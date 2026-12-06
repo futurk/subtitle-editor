@@ -1,0 +1,3637 @@
+import os
+import sys
+import re
+import json
+import copy
+import time
+import bisect
+import locale
+import hashlib
+import shutil
+import tempfile
+import platform
+import subprocess
+import numpy as np
+import pyqtgraph as pg
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QFileDialog, QTableWidget, QTableWidgetItem,
+    QHeaderView, QSplitter, QLabel, QMessageBox, QStackedWidget,
+    QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
+    QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
+    QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
+    QProgressDialog
+)
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimediaWidgets import QVideoWidget
+from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+from PyQt6.QtGui import QAction, QKeySequence, QColor, QBrush, QOpenGLContext
+from PyQt6.QtCore import Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, pyqtSignal
+
+try:
+    locale.setlocale(locale.LC_NUMERIC, "C")
+except Exception:
+    pass
+
+try:
+    import mpv  # type: ignore
+    HAS_MPV = True
+except (ImportError, OSError):
+    mpv = None
+    HAS_MPV = False
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
+ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+DEFAULT_ROW_BG = QBrush()
+DEFAULT_ROW_FG = QBrush()
+
+COMMON_LANGUAGES: list[tuple[str, str]] = [
+    ("", "Not set"),
+    ("en", "English (en)"),
+    ("tr", "Turkish (tr)"),
+    ("es", "Spanish (es)"),
+    ("fr", "French (fr)"),
+    ("de", "German (de)"),
+    ("it", "Italian (it)"),
+    ("pt", "Portuguese (pt)"),
+    ("ru", "Russian (ru)"),
+    ("ar", "Arabic (ar)"),
+    ("ja", "Japanese (ja)"),
+    ("ko", "Korean (ko)"),
+    ("zh", "Chinese (zh)"),
+]
+KNOWN_LANG_CODES = {code for code, _ in COMMON_LANGUAGES if code}
+
+
+def is_dark_theme() -> bool:
+    app = QApplication.instance()
+    if app is None:
+        return False
+    return app.palette().window().color().lightness() < 128
+
+
+def get_theme_colors() -> dict:
+    if is_dark_theme():
+        return {
+            "grid": "#44444a",
+            "border": "#44444a",
+            "header_bg": "#2b2b30",
+            "header_fg": "#e4e4e7",
+            "active_bg": QBrush(QColor("#4a3f1f")),
+            "active_fg": QBrush(QColor("#ffecb3")),
+            "merged_bg": QBrush(QColor("#1f3a29")),
+            "merged_fg": QBrush(QColor("#c8e6c9")),
+            "muted_text": "#a1a1aa",
+        }
+    return {
+        "grid": "#d4d4d8",
+        "border": "#c4c4cc",
+        "header_bg": "#f4f4f5",
+        "header_fg": "#18181b",
+        "active_bg": QBrush(QColor("#fff3cd")),
+        "active_fg": QBrush(QColor("#111111")),
+        "merged_bg": QBrush(QColor("#e8f5e9")),
+        "merged_fg": QBrush(QColor("#111111")),
+        "muted_text": "#555555",
+    }
+
+
+# --- Offline OS TTS Engine ---
+
+class OfflineTTSEngine:
+    """Zero-dependency offline TTS wrapper for macOS (`say`), Windows (`System.Speech`), and Linux (`espeak-ng`/`espeak`)."""
+
+    @staticmethod
+    def list_voices() -> list[tuple[str, str]]:
+        """Returns list of (voice_id, display_label) available on the current OS."""
+        system = platform.system()
+        voices: list[tuple[str, str]] = []
+
+        try:
+            if system == "Darwin" and shutil.which("say"):
+                out = subprocess.check_output(["say", "-v", "?"], text=True, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    m = re.match(r"^(.+?)\s+([a-zA-Z]{2,3}[_-][a-zA-Z0-9]+)\s+#", line)
+                    if m:
+                        name = m.group(1).strip()
+                        locale = m.group(2).strip()
+                        voices.append((name, f"{name} ({locale})"))
+            elif system == "Windows":
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$s.GetInstalledVoices() | Where-Object {$_.Enabled} | ForEach-Object { "
+                    "$v = $_.VoiceInfo; Write-Output ($v.Name + '|' + $v.Culture.Name) }"
+                )
+                out = subprocess.check_output(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    text=True,
+                    stderr=subprocess.DEVNULL
+                )
+                for line in out.splitlines():
+                    if "|" in line:
+                        name, culture = line.strip().split("|", 1)
+                        voices.append((name, f"{name} ({culture})"))
+            else:
+                espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+                if espeak_bin:
+                    out = subprocess.check_output(
+                        [espeak_bin, "--voices"], text=True, stderr=subprocess.DEVNULL
+                    )
+                    for line in out.splitlines()[1:]:
+                        parts = line.split()
+                        if len(parts) >= 4:
+                            lang_code = parts[1]
+                            voice_name = parts[3]
+                            voices.append((lang_code, f"{voice_name} ({lang_code})"))
+        except Exception:
+            pass
+
+        return voices
+
+    @classmethod
+    def resolve_voice_for_language(cls, lang_code: str, voices: list[tuple[str, str]]) -> str:
+        if not lang_code or not voices:
+            return ""
+        target = lang_code.strip().lower().replace("_", "-")
+        primary = target.split("-")[0]
+
+        candidates: list[tuple[int, str]] = []
+        for voice_id, label in voices:
+            low_label = label.lower().replace("_", "-")
+            low_id = voice_id.lower()
+
+            exact_match = (f"({target})" in low_label) or (low_id == target)
+            prefix_match = (
+                bool(re.search(rf"\({re.escape(primary)}(?:-[a-z0-9]+)?\)", low_label))
+                or (low_id.split("-")[0] == primary)
+            )
+            if not (exact_match or prefix_match):
+                continue
+
+            # Score higher for Premium/Enhanced neural voices and exact locale matches;
+            # penalize novelty/legacy voices like Fred, Zarvox, Albert, etc.
+            score = 10 if exact_match else 5
+            if "(premium)" in low_id:
+                score += 20
+            elif "(enhanced)" in low_id:
+                score += 15
+            elif any(bad in low_id for bad in ("fred", "albert", "bad news", "bahh", "bells", "boing", "bubbles", "cellos", "deranged", "good news", "hysterical", "junior", "kathy", "organ", "princess", "ralph", "superstar", "trinoids", "whisper", "wobble", "zarvox")):
+                score -= 50
+
+            candidates.append((score, voice_id))
+
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    @classmethod
+    def synthesize_to_wav(
+        cls,
+        text: str,
+        out_wav_path: str,
+        lang_code: str = "",
+        voice_id: str = ""
+    ):
+        """Synthesizes `text` offline and writes a normalized 44.1kHz stereo PCM WAV file."""
+        clean_text = re.sub(r"\s+", " ", text).strip()
+        if not clean_text:
+            raise ValueError("Empty text passed to TTS.")
+
+        system = platform.system()
+        chosen_voice = voice_id.strip()
+        if not chosen_voice and lang_code and chosen_voice != "__system__":
+            chosen_voice = cls.resolve_voice_for_language(lang_code, cls.list_voices())
+
+        raw_temp = out_wav_path + ".raw_tts.wav"
+
+        try:
+            if system == "Darwin":
+                if not shutil.which("say"):
+                    raise RuntimeError("macOS 'say' command not found.")
+                cmd = ["say", "-o", raw_temp, "--data-format=LEI16@22050"]
+                if chosen_voice and chosen_voice != "__system__":
+                    cmd.extend(["-v", chosen_voice])
+                cmd.append(clean_text)
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+            elif system == "Windows":
+                ps_script = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "if ($env:TTS_VOICE -ne '' -and $env:TTS_VOICE -ne '__system__') { "
+                    "  try { $s.SelectVoice($env:TTS_VOICE) } catch {} "
+                    "}; "
+                    "$s.SetOutputToWaveFile($env:TTS_OUT); "
+                    "$s.Speak($env:TTS_TEXT); "
+                    "$s.Dispose();"
+                )
+                env = os.environ.copy()
+                env["TTS_VOICE"] = chosen_voice
+                env["TTS_OUT"] = raw_temp
+                env["TTS_TEXT"] = clean_text
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_script],
+                    check=True,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE
+                )
+            else:
+                espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+                if not espeak_bin:
+                    raise RuntimeError(
+                        "No offline TTS engine found. Install 'espeak-ng' (or 'espeak') on Linux."
+                    )
+                cmd = [espeak_bin, "-w", raw_temp]
+                voice_arg = "" if chosen_voice == "__system__" else (chosen_voice or lang_code.strip())
+                if voice_arg:
+                    cmd.extend(["-v", voice_arg])
+                cmd.append(clean_text)
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+            norm_cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", raw_temp,
+                "-ar", "44100",
+                "-ac", "2",
+                "-c:a", "pcm_s16le",
+                out_wav_path
+            ]
+            subprocess.run(norm_cmd, check=True)
+        finally:
+            if os.path.exists(raw_temp):
+                try:
+                    os.remove(raw_temp)
+                except OSError:
+                    pass
+
+# --- Time, SRT & JSON Helpers ---
+
+def detect_language_from_filename(filepath: str) -> str:
+    """Extracts trailing language tags such as 'clip.en.srt' or 'movie_tr.srt' -> 'en' / 'tr'."""
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    match = re.search(r"[._-]([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)$", stem)
+    if not match:
+        return ""
+    candidate = match.group(1)
+    primary = candidate.split("-")[0].lower()
+    if primary in KNOWN_LANG_CODES:
+        return candidate.lower() if "-" not in candidate else f"{primary}-{candidate.split('-')[1].upper()}"
+    return ""
+
+
+def format_srt_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    hrs = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    ms = int(round((seconds - int(seconds)) * 1000))
+    if ms == 1000:
+        secs += 1
+        ms = 0
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def format_display_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    mins = int(seconds // 60)
+    secs = seconds % 60
+    return f"{mins:02d}:{secs:05.2f}"
+
+
+def parse_srt_time(time_str: str) -> float:
+    h, m, s_ms = time_str.strip().split(":")
+    s, ms = s_ms.replace(".", ",").split(",")
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def parse_srt_with_indices(content: str) -> tuple[list[dict], int | None]:
+    """Parses SRT blocks and returns (subtitles, last_explicit_index_value)."""
+    blocks = re.split(r"\n\s*\n", content.strip())
+    subtitles = []
+    last_index: int | None = None
+
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            time_line_idx = 1 if "-->" in lines[1] else 0
+            if "-->" not in lines[time_line_idx]:
+                continue
+            if time_line_idx == 1 and lines[0].isdigit():
+                last_index = int(lines[0])
+            start_str, end_str = lines[time_line_idx].split("-->")
+            text = "\n".join(lines[time_line_idx + 1:])
+            subtitles.append({
+                "start": parse_srt_time(start_str),
+                "end": parse_srt_time(end_str),
+                "text": text,
+                "translation": ""
+            })
+    return subtitles, last_index
+
+
+def parse_srt(content: str) -> list[dict]:
+    subtitles, _ = parse_srt_with_indices(content)
+    return subtitles
+
+
+def parse_json_subtitles(content: str) -> tuple[list[dict], dict[str, str]]:
+    data = json.loads(content)
+    metadata = {"source_language": "", "translation_language": ""}
+
+    if isinstance(data, dict):
+        raw_meta = data.get("metadata", {})
+        if isinstance(raw_meta, dict):
+            metadata["source_language"] = str(raw_meta.get("source_language", "")).strip()
+            metadata["translation_language"] = str(raw_meta.get("translation_language", "")).strip()
+        items = data.get("subtitles", [])
+    else:
+        items = data
+
+    subtitles = []
+    for item in items:
+        subtitles.append({
+            "start": max(0.0, float(item.get("start", 0.0))),
+            "end": max(0.0, float(item.get("end", 0.0))),
+            "text": str(item.get("text", "")),
+            "translation": str(item.get("translation", ""))
+        })
+    return subtitles, metadata
+
+
+def dump_srt(subtitles: list[dict], field: str = "text") -> str:
+    output = []
+    for idx, sub in enumerate(subtitles, start=1):
+        start = format_srt_time(sub["start"])
+        end = format_srt_time(sub["end"])
+        content = sub.get(field, "")
+        output.append(f"{idx}\n{start} --> {end}\n{content}")
+    return "\n\n".join(output) + "\n"
+
+
+def dump_json(
+    subtitles: list[dict],
+    source_language: str = "",
+    translation_language: str = ""
+) -> str:
+    records = []
+    for idx, sub in enumerate(subtitles, start=1):
+        start = round(sub["start"], 3)
+        end = round(sub["end"], 3)
+        records.append({
+            "index": idx,
+            "start": start,
+            "end": end,
+            "duration": round(max(0.0, end - start), 3),
+            "text": sub.get("text", ""),
+            "translation": sub.get("translation", "")
+        })
+
+    payload = {
+        "metadata": {
+            "source_language": source_language.strip(),
+            "translation_language": translation_language.strip()
+        },
+        "subtitles": records
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def merge_subtitles_by_pause(subtitles: list[dict], pause_threshold_ms: int) -> list[tuple[dict, int]]:
+    if not subtitles:
+        return []
+
+    ordered = sorted(copy.deepcopy(subtitles), key=lambda s: s["start"])
+    threshold_sec = pause_threshold_ms / 1000.0
+
+    merged: list[tuple[dict, int]] = [(ordered[0], 1)]
+    for nxt in ordered[1:]:
+        prev_sub, count = merged[-1]
+        gap_sec = nxt["start"] - prev_sub["end"]
+        if gap_sec <= threshold_sec + 1e-6:
+            prev_sub["end"] = max(prev_sub["end"], nxt["end"])
+            prev_sub["text"] = f"{prev_sub['text'].strip()} {nxt['text'].strip()}".strip()
+            prev_tr = prev_sub.get("translation", "").strip()
+            nxt_tr = nxt.get("translation", "").strip()
+            if prev_tr or nxt_tr:
+                prev_sub["translation"] = f"{prev_tr} {nxt_tr}".strip()
+            merged[-1] = (prev_sub, count + 1)
+        else:
+            merged.append((nxt, 1))
+
+    return merged
+
+
+def apply_table_theme(table: QTableWidget):
+    colors = get_theme_colors()
+    table.setShowGrid(True)
+    table.setStyleSheet(f"""
+        QTableWidget {{
+            gridline-color: {colors['grid']};
+            border: 1px solid {colors['border']};
+        }}
+        QHeaderView::section {{
+            background-color: {colors['header_bg']};
+            color: {colors['header_fg']};
+            padding: 4px 6px;
+            border: none;
+            border-right: 1px solid {colors['border']};
+            border-bottom: 1px solid {colors['border']};
+            font-weight: bold;
+        }}
+    """)
+
+
+# --- Background Audio Export Worker (QThread) ---
+
+class AudioExportWorker(QThread):
+    progress_updated = pyqtSignal(int, int, str)  # current, total, status_message
+    export_finished = pyqtSignal(str)             # summary message
+    export_failed = pyqtSignal(str)               # error message
+    export_cancelled = pyqtSignal()
+
+    def __init__(
+        self,
+        media_path: str,
+        subtitles: list[dict],
+        duration_sec: float,
+        options: dict,
+        target_path: str,
+        parent=None
+    ):
+        super().__init__(parent)
+        self.media_path = media_path
+        self.subtitles = subtitles
+        self.duration_sec = duration_sec
+        self.options = options
+        self.target_path = target_path
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        mode = self.options["mode"]                         # "separate" | "concat"
+        sequence = self.options["sequence"]                 # list of tokens: ["orig", "pause", "trans"]
+        ext = self.options["ext"]                           # "wav" | "mp3" | "m4a"
+        leading_silence_sec = self.options["leading_silence_ms"] / 1000.0
+        padding_sec = self.options["padding_ms"] / 1000.0
+        seg_pause_sec = self.options["seg_pause_ms"] / 1000.0
+        line_pause_sec = self.options["line_pause_ms"] / 1000.0
+        tts_lang = self.options["tts_lang"]
+        tts_voice = self.options["tts_voice"]
+
+        needs_orig = "orig" in sequence
+        needs_trans = "trans" in sequence
+
+        codec_args = {
+            "wav": ["-c:a", "pcm_s16le"],
+            "mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+            "m4a": ["-c:a", "aac", "-b:a", "192k"],
+        }[ext]
+
+        items: list[dict] = []
+        for sub in self.subtitles:
+            start = max(0.0, sub["start"] - padding_sec)
+            end = sub["end"] + padding_sec
+            if self.duration_sec > 0:
+                end = min(self.duration_sec, end)
+            tr_text = sub.get("translation", "").strip()
+
+            has_valid_orig = end > start + 0.005
+            has_valid_trans = bool(tr_text)
+
+            if needs_orig and not needs_trans and not has_valid_orig:
+                continue
+            if needs_trans and not needs_orig and not has_valid_trans:
+                continue
+            if not has_valid_orig and not has_valid_trans:
+                continue
+
+            items.append({
+                "start": start,
+                "end": end,
+                "has_orig": has_valid_orig,
+                "translation": tr_text,
+                "tts_wav": None,
+            })
+
+        if not items:
+            self.export_failed.emit("No valid subtitle lines or translations found to export.")
+            return
+
+        total_steps = len(items) * (2 if needs_trans else 1)
+        step = 0
+        tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
+
+        try:
+            # Stage 1: Synthesize offline TTS WAV files if sequence uses "trans"
+            if needs_trans:
+                for idx, item in enumerate(items, start=1):
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
+                    step += 1
+                    self.progress_updated.emit(
+                        step, total_steps, f"Synthesizing offline TTS ({idx}/{len(items)})..."
+                    )
+                    if item["translation"]:
+                        wav_path = os.path.join(tmp_dir, f"tts_{idx:04d}.wav")
+                        OfflineTTSEngine.synthesize_to_wav(
+                            text=item["translation"],
+                            out_wav_path=wav_path,
+                            lang_code=tts_lang,
+                            voice_id=tts_voice
+                        )
+                        item["tts_wav"] = wav_path
+
+            # Stage 2: Assemble via FFmpeg
+            if mode == "separate":
+                exported_count = 0
+                for idx, item in enumerate(items, start=1):
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
+                    step += 1
+                    self.progress_updated.emit(
+                        step, total_steps, f"Rendering clip ({idx}/{len(items)})..."
+                    )
+
+                    filename = f"{idx:04d}_{item['start']:.2f}-{item['end']:.2f}.{ext}"
+                    out_file = os.path.join(self.target_path, filename)
+                    self._render_single_line_file(
+                        item, sequence, leading_silence_sec, seg_pause_sec, codec_args, out_file
+                    )
+                    exported_count += 1
+
+                self.export_finished.emit(
+                    f"Exported {exported_count} audio clip(s) to:\n{self.target_path}"
+                )
+            else:
+                self.progress_updated.emit(
+                    total_steps, total_steps, "Concatenating all lines with FFmpeg..."
+                )
+                self._render_concatenated_file(
+                    items,
+                    sequence,
+                    leading_silence_sec,
+                    seg_pause_sec,
+                    line_pause_sec,
+                    codec_args,
+                    self.target_path
+                )
+                if self._cancelled:
+                    self.export_cancelled.emit()
+                    return
+                self.export_finished.emit(
+                    f"Exported {len(items)} line(s) into:\n{self.target_path}"
+                )
+
+        except FileNotFoundError as e:
+            self.export_failed.emit(f"Required executable not found:\n{e}")
+        except subprocess.CalledProcessError as e:
+            err_detail = e.stderr.decode("utf-8", errors="ignore") if isinstance(e.stderr, bytes) else str(e)
+            self.export_failed.emit(f"Command failed:\n{err_detail or e}")
+        except Exception as e:
+            self.export_failed.emit(str(e))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _render_single_line_file(
+        self,
+        item: dict,
+        sequence: list[str],
+        leading_silence_sec: float,
+        seg_pause_sec: float,
+        codec_args: list[str],
+        out_file: str
+    ):
+        inputs: list[str] = []
+        media_idx = -1
+        tts_idx = -1
+
+        if "orig" in sequence and item["has_orig"]:
+            media_idx = len(inputs) // 2
+            inputs.extend(["-i", self.media_path])
+        if "trans" in sequence and item["tts_wav"]:
+            tts_idx = len(inputs) // 2
+            inputs.extend(["-i", item["tts_wav"]])
+
+        filter_parts: list[str] = []
+        concat_labels: list[str] = []
+
+        if leading_silence_sec > 0:
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]")
+            concat_labels.append("[lead]")
+
+        for step_i, token in enumerate(sequence):
+            if token == "pause" and seg_pause_sec > 0:
+                lbl = f"[p{step_i}]"
+                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_pause_sec:.3f}{lbl}")
+                concat_labels.append(lbl)
+            elif token == "orig" and media_idx >= 0:
+                lbl = f"[o{step_i}]"
+                filter_parts.append(
+                    f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
+                    f"aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{lbl}"
+                )
+                concat_labels.append(lbl)
+            elif token == "trans" and tts_idx >= 0:
+                lbl = f"[t{step_i}]"
+                filter_parts.append(f"[{tts_idx}:a]asetpts=PTS-STARTPTS{lbl}")
+                concat_labels.append(lbl)
+
+        if not concat_labels:
+            return
+
+        if len(concat_labels) == 1:
+            final_label = concat_labels[0]
+        else:
+            final_label = "[outa]"
+            filter_parts.append(
+                f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1{final_label}"
+            )
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", final_label,
+            *codec_args,
+            out_file
+        ]
+        subprocess.run(cmd, check=True)
+
+    def _render_concatenated_file(
+        self,
+        items: list[dict],
+        sequence: list[str],
+        leading_silence_sec: float,
+        seg_pause_sec: float,
+        line_pause_sec: float,
+        codec_args: list[str],
+        out_file: str
+    ):
+        inputs: list[str] = []
+        media_idx = -1
+        if "orig" in sequence:
+            media_idx = 0
+            inputs.extend(["-i", self.media_path])
+
+        tts_input_indices: dict[int, int] = {}
+        for row_idx, item in enumerate(items):
+            if "trans" in sequence and item["tts_wav"]:
+                tts_input_indices[row_idx] = len(inputs) // 2
+                inputs.extend(["-i", item["tts_wav"]])
+
+        filter_parts: list[str] = []
+        concat_labels: list[str] = []
+        uid = 0
+
+        if leading_silence_sec > 0:
+            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]")
+            concat_labels.append("[lead]")
+
+        for row_idx, item in enumerate(items):
+            if self._cancelled:
+                return
+
+            line_added = False
+            for token in sequence:
+                if token == "pause" and seg_pause_sec > 0:
+                    lbl = f"[s{uid}]"
+                    uid += 1
+                    filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_pause_sec:.3f}{lbl}")
+                    concat_labels.append(lbl)
+                    line_added = True
+                elif token == "orig" and media_idx >= 0 and item["has_orig"]:
+                    lbl = f"[o{uid}]"
+                    uid += 1
+                    filter_parts.append(
+                        f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
+                        f"aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{lbl}"
+                    )
+                    concat_labels.append(lbl)
+                    line_added = True
+                elif token == "trans" and row_idx in tts_input_indices:
+                    lbl = f"[t{uid}]"
+                    uid += 1
+                    in_idx = tts_input_indices[row_idx]
+                    filter_parts.append(f"[{in_idx}:a]asetpts=PTS-STARTPTS{lbl}")
+                    concat_labels.append(lbl)
+                    line_added = True
+
+            if line_added and row_idx < len(items) - 1 and line_pause_sec > 0:
+                lbl = f"[lp{uid}]"
+                uid += 1
+                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={line_pause_sec:.3f}{lbl}")
+                concat_labels.append(lbl)
+
+        if not concat_labels:
+            raise RuntimeError("No audio segments generated for concatenation.")
+
+        if len(concat_labels) == 1:
+            final_label = concat_labels[0]
+        else:
+            final_label = "[outa]"
+            filter_parts.append(
+                f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1{final_label}"
+            )
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", final_label,
+            *codec_args,
+            out_file
+        ]
+        subprocess.run(cmd, check=True)
+
+
+# --- Export Audio Clips Options Dialog ---
+
+class ExportAudioClipsDialog(QDialog):
+    MODES = [
+        ("Single concatenated file", "concat"),
+        ("Separate files (one per line)", "separate"),
+    ]
+    SEQUENCES = [
+        ("Original Only", ["orig"]),
+        ("Original → Pause → Translation (TTS)", ["orig", "pause", "trans"]),
+        ("Original → Pause → Translation (TTS) → Pause → Original", ["orig", "pause", "trans", "pause", "orig"]),
+        ("Translation (TTS) Only", ["trans"]),
+    ]
+    FORMATS = [
+        ("WAV (PCM 16-bit, lossless)", "wav"),
+        ("MP3 (192 kbps)", "mp3"),
+        ("M4A / AAC (192 kbps)", "m4a"),
+    ]
+
+    def __init__(
+        self,
+        line_count: int,
+        has_translations: bool,
+        translation_lang: str = "",
+        parent=None
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Export Audio Clips")
+        self.resize(480, 340)
+        self._line_count = line_count
+        self._translation_lang = translation_lang
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.combo_mode = QComboBox()
+        for label, mode in self.MODES:
+            self.combo_mode.addItem(label, mode)
+        self.combo_mode.setCurrentIndex(0 if has_translations else 1)
+
+        self.combo_sequence = QComboBox()
+        for label, tokens in self.SEQUENCES:
+            self.combo_sequence.addItem(label, tokens)
+        # Default to "Original -> Pause -> Translation (TTS)" when translations exist
+        self.combo_sequence.setCurrentIndex(1 if has_translations else 0)
+
+        self.combo_voice = QComboBox()
+        auto_label = (
+            f"Auto (best match for '{translation_lang}')" if translation_lang else "Auto (OS system default)"
+        )
+        self.combo_voice.addItem(auto_label, "")
+        self.combo_voice.addItem("OS System Default Voice (exact Terminal 'say' default)", "__system__")
+        for voice_id, voice_label in OfflineTTSEngine.list_voices():
+            self.combo_voice.addItem(voice_label, voice_id)
+
+        self.spin_leading_silence = QSpinBox()
+        self.spin_leading_silence.setRange(0, 30000)
+        self.spin_leading_silence.setSingleStep(100)
+        self.spin_leading_silence.setValue(0)
+        self.spin_leading_silence.setSuffix(" ms")
+
+        self.spin_seg_pause = QSpinBox()
+        self.spin_seg_pause.setRange(0, 30000)
+        self.spin_seg_pause.setSingleStep(100)
+        self.spin_seg_pause.setValue(1000)
+        self.spin_seg_pause.setSuffix(" ms")
+
+        self.spin_line_pause = QSpinBox()
+        self.spin_line_pause.setRange(0, 30000)
+        self.spin_line_pause.setSingleStep(100)
+        self.spin_line_pause.setValue(1000)
+        self.spin_line_pause.setSuffix(" ms")
+
+        self.combo_format = QComboBox()
+        for label, ext in self.FORMATS:
+            self.combo_format.addItem(label, ext)
+
+        self.spin_padding = QSpinBox()
+        self.spin_padding.setRange(0, 5000)
+        self.spin_padding.setSingleStep(25)
+        self.spin_padding.setValue(0)
+        self.spin_padding.setSuffix(" ms")
+
+        form.addRow("Export Mode:", self.combo_mode)
+        form.addRow("Line Sequence:", self.combo_sequence)
+        form.addRow("Offline TTS Voice:", self.combo_voice)
+        form.addRow("Leading Silence:", self.spin_leading_silence)
+        form.addRow("Between-Segment Pause:", self.spin_seg_pause)
+        form.addRow("Between-Line Pause:", self.spin_line_pause)
+        form.addRow("Audio Format:", self.combo_format)
+        form.addRow("Original Trim Padding:", self.spin_padding)
+
+        self.info_label = QLabel("")
+        self.info_label.setWordWrap(True)
+        self.info_label.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout.addLayout(form)
+        layout.addWidget(self.info_label)
+        layout.addWidget(self.buttons)
+
+        self.combo_mode.currentIndexChanged.connect(self._update_state)
+        self.combo_sequence.currentIndexChanged.connect(self._update_state)
+        self.combo_format.currentIndexChanged.connect(self._update_state)
+        self.spin_leading_silence.valueChanged.connect(self._update_state)
+        self.spin_seg_pause.valueChanged.connect(self._update_state)
+        self.spin_line_pause.valueChanged.connect(self._update_state)
+
+        self._update_state()
+
+    def _update_state(self):
+        mode = str(self.combo_mode.currentData())
+        tokens: list[str] = self.combo_sequence.currentData()
+        ext = str(self.combo_format.currentData())
+
+        is_concat = mode == "concat"
+        uses_tts = "trans" in tokens
+        uses_orig = "orig" in tokens
+        uses_seg_pause = "pause" in tokens
+
+        self.combo_voice.setEnabled(uses_tts)
+        self.spin_seg_pause.setEnabled(uses_seg_pause)
+        self.spin_line_pause.setEnabled(is_concat)
+        self.spin_padding.setEnabled(uses_orig)
+
+        ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        pattern_preview = " → ".join(
+            f"{self.spin_seg_pause.value()}ms Pause" if t == "pause"
+            else "Original" if t == "orig"
+            else "Translation TTS"
+            for t in tokens
+        )
+        lead_ms = self.spin_leading_silence.value()
+        lead_note = f"{lead_ms}ms leading silence + " if lead_ms > 0 else ""
+
+        if is_concat:
+            lp = self.spin_line_pause.value()
+            lp_note = f" (+ {lp}ms between lines)" if lp > 0 else ""
+            self.info_label.setText(
+                f"{lead_note}[{pattern_preview}]{lp_note} → single .{ext} file ({self._line_count} lines)."
+            )
+            ok_btn.setText("Choose File & Export")
+        else:
+            self.info_label.setText(
+                f"Per file: {lead_note}{pattern_preview} → {self._line_count} separate .{ext} files."
+            )
+            ok_btn.setText("Choose Folder & Export")
+
+    def get_options(self) -> dict:
+        return {
+            "mode": str(self.combo_mode.currentData()),
+            "sequence": list(self.combo_sequence.currentData()),
+            "ext": str(self.combo_format.currentData()),
+            "leading_silence_ms": self.spin_leading_silence.value(),
+            "padding_ms": self.spin_padding.value(),
+            "seg_pause_ms": self.spin_seg_pause.value(),
+            "line_pause_ms": self.spin_line_pause.value(),
+            "tts_lang": self._translation_lang,
+            "tts_voice": str(self.combo_voice.currentData() or ""),
+        }
+
+
+# --- Language Metadata Dialog ---
+
+class LanguageMetadataDialog(QDialog):
+    def __init__(self, source_lang: str = "", translation_lang: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Language Metadata")
+        self.resize(380, 160)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.combo_source = self._build_lang_combo(source_lang)
+        self.combo_translation = self._build_lang_combo(translation_lang)
+
+        form.addRow("Original Content Language:", self.combo_source)
+        form.addRow("Translation Language:", self.combo_translation)
+
+        hint = QLabel("Select a preset or type any ISO / BCP-47 code (e.g., en, tr, pt-BR).")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout.addLayout(form)
+        layout.addWidget(hint)
+        layout.addWidget(buttons)
+
+    def _build_lang_combo(self, current_code: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+
+        matched_idx = -1
+        clean_current = current_code.strip()
+        for idx, (code, label) in enumerate(COMMON_LANGUAGES):
+            combo.addItem(label, code)
+            if code and code.lower() == clean_current.lower():
+                matched_idx = idx
+
+        if matched_idx >= 0:
+            combo.setCurrentIndex(matched_idx)
+        elif clean_current:
+            combo.setEditText(clean_current)
+        else:
+            combo.setCurrentIndex(0)
+
+        return combo
+
+    @staticmethod
+    def _extract_code(combo: QComboBox) -> str:
+        text = combo.currentText().strip()
+        idx = combo.findText(text)
+        if idx >= 0:
+            return str(combo.itemData(idx) or "").strip()
+        match = re.search(r"\(([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)\)$", text)
+        if match:
+            return match.group(1)
+        return text
+
+    def get_languages(self) -> tuple[str, str]:
+        return (
+            self._extract_code(self.combo_source),
+            self._extract_code(self.combo_translation),
+        )
+
+
+# --- Merge Short Lines Dialog ---
+
+class MergeShortLinesDialog(QDialog):
+    def __init__(self, subtitles: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Merge Short Lines")
+        self.resize(760, 480)
+        self._source_subtitles = copy.deepcopy(subtitles)
+        self.merged_result: list[dict] = copy.deepcopy(subtitles)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        controls = QHBoxLayout()
+        lbl_param = QLabel("Pause Threshold (ms):")
+        self.spin_threshold = QSpinBox()
+        self.spin_threshold.setRange(0, 10000)
+        self.spin_threshold.setSingleStep(50)
+        self.spin_threshold.setValue(300)
+        self.spin_threshold.setSuffix(" ms")
+        self.spin_threshold.valueChanged.connect(self._update_preview)
+
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setStyleSheet("font-weight: bold; color: #4caf50;")
+
+        controls.addWidget(lbl_param)
+        controls.addWidget(self.spin_threshold)
+        controls.addSpacing(16)
+        controls.addWidget(self.lbl_summary)
+        controls.addStretch()
+
+        self.preview_table = QTableWidget(0, 5)
+        self.preview_table.setHorizontalHeaderLabels(
+            ["Start (s)", "End (s)", "Duration (s)", "Merged", "Resulting Subtitle Text"]
+        )
+        for col in (0, 1, 2, 3):
+            self.preview_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.preview_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.preview_table.setWordWrap(True)
+        apply_table_theme(self.preview_table)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Apply Merge")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout.addLayout(controls)
+        layout.addWidget(self.preview_table, stretch=1)
+        layout.addWidget(buttons)
+
+        self._update_preview(self.spin_threshold.value())
+
+    def _update_preview(self, threshold_ms: int):
+        colors = get_theme_colors()
+        merged_pairs = merge_subtitles_by_pause(self._source_subtitles, threshold_ms)
+        self.merged_result = [sub for sub, _ in merged_pairs]
+
+        orig_count = len(self._source_subtitles)
+        new_count = len(merged_pairs)
+        reduced = orig_count - new_count
+        self.lbl_summary.setText(f"{orig_count} lines → {new_count} lines ({reduced} merged)")
+
+        self.preview_table.setRowCount(new_count)
+        for row, (sub, count) in enumerate(merged_pairs):
+            duration = max(0.0, sub["end"] - sub["start"])
+            items = [
+                QTableWidgetItem(f"{sub['start']:.2f}"),
+                QTableWidgetItem(f"{sub['end']:.2f}"),
+                QTableWidgetItem(f"{duration:.2f}"),
+                QTableWidgetItem(f"{count}x" if count > 1 else "1"),
+                QTableWidgetItem(sub["text"])
+            ]
+            items[3].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            for col, item in enumerate(items):
+                if count > 1:
+                    item.setBackground(colors["merged_bg"])
+                    item.setForeground(colors["merged_fg"])
+                self.preview_table.setItem(row, col, item)
+
+
+# --- Multi-Resolution Waveform Extraction, Streaming & Disk Peak Cache ---
+
+WAVEFORM_CACHE_VERSION = 1
+WAVEFORM_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MB
+
+
+def _get_waveform_cache_dir() -> str:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = xdg_cache if xdg_cache else os.path.expanduser("~/.cache")
+    return os.path.join(base, "subtitle-editor", "waveforms")
+
+
+def _get_waveform_cache_path(filepath: str, sample_rate: int) -> str | None:
+    try:
+        real_path = os.path.realpath(filepath)
+        st = os.stat(real_path)
+    except OSError:
+        return None
+    key_raw = f"v{WAVEFORM_CACHE_VERSION}|{real_path}|{st.st_size}|{st.st_mtime_ns}|{sample_rate}"
+    digest = hashlib.sha256(key_raw.encode("utf-8", errors="surrogateescape")).hexdigest()
+    return os.path.join(_get_waveform_cache_dir(), f"{digest}.npz")
+
+
+class WaveformData:
+    def __init__(
+        self,
+        sample_rate: int,
+        samples: np.ndarray,
+        levels: list[tuple[int, np.ndarray, np.ndarray]],
+        peak_abs: float = 1.0
+    ):
+        self.sample_rate = sample_rate
+        self.samples = samples          # int16 1D
+        self.levels = levels            # list of (bucket_size, mins_int16, maxs_int16)
+        self.peak_abs = max(1.0, float(peak_abs))
+        self.duration_sec = samples.size / float(sample_rate) if samples.size else 0.0
+
+
+def _downsample_minmax_step(
+    mins_in: np.ndarray,
+    maxs_in: np.ndarray,
+    factor: int
+) -> tuple[np.ndarray, np.ndarray]:
+    n = mins_in.size
+    full = n // factor
+    if full > 0:
+        mins = mins_in[: full * factor].reshape(full, factor).min(axis=1)
+        maxs = maxs_in[: full * factor].reshape(full, factor).max(axis=1)
+    else:
+        mins = np.empty(0, dtype=np.int16)
+        maxs = np.empty(0, dtype=np.int16)
+    rem = n % factor
+    if rem > 0:
+        tail_min = np.array([mins_in[full * factor :].min()], dtype=np.int16)
+        tail_max = np.array([maxs_in[full * factor :].max()], dtype=np.int16)
+        mins = np.concatenate([mins, tail_min])
+        maxs = np.concatenate([maxs, tail_max])
+    return mins.astype(np.int16, copy=False), maxs.astype(np.int16, copy=False)
+
+
+def build_waveform_pyramid(
+    samples: np.ndarray,
+    sample_rate: int,
+    peak_abs: float | None = None
+) -> WaveformData:
+    if peak_abs is None:
+        if samples.size > 0:
+            peak_abs = float(max(abs(int(samples.min())), abs(int(samples.max())), 1))
+        else:
+            peak_abs = 1.0
+
+    levels: list[tuple[int, np.ndarray, np.ndarray]] = []
+    cur_mins = samples
+    cur_maxs = samples
+    bucket_size = 1
+    for factor in (10, 10, 10, 10):
+        bucket_size *= factor
+        if cur_mins.size < factor * 2:
+            break
+        cur_mins, cur_maxs = _downsample_minmax_step(cur_mins, cur_maxs, factor)
+        levels.append((bucket_size, cur_mins, cur_maxs))
+    return WaveformData(sample_rate=sample_rate, samples=samples, levels=levels, peak_abs=peak_abs)
+
+
+def _load_waveform_cache(cache_path: str, sample_rate: int) -> WaveformData | None:
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with np.load(cache_path, allow_pickle=False) as archive:
+            if int(archive["version"]) != WAVEFORM_CACHE_VERSION:
+                return None
+            if int(archive["sample_rate"]) != sample_rate:
+                return None
+            samples = np.asarray(archive["samples"], dtype=np.int16)
+            peak_abs = float(archive["peak_abs"])
+            bucket_sizes = archive["bucket_sizes"]
+            levels: list[tuple[int, np.ndarray, np.ndarray]] = []
+            for idx, b_size in enumerate(bucket_sizes):
+                mins = np.asarray(archive[f"min_{idx}"], dtype=np.int16)
+                maxs = np.asarray(archive[f"max_{idx}"], dtype=np.int16)
+                levels.append((int(b_size), mins, maxs))
+        try:
+            os.utime(cache_path, None)
+        except OSError:
+            pass
+        return WaveformData(sample_rate=sample_rate, samples=samples, levels=levels, peak_abs=peak_abs)
+    except Exception:
+        try:
+            os.remove(cache_path)
+        except OSError:
+            pass
+        return None
+
+
+def _evict_waveform_cache(cache_dir: str, max_bytes: int = WAVEFORM_CACHE_MAX_BYTES):
+    try:
+        entries = []
+        total_size = 0
+        for name in os.listdir(cache_dir):
+            if not name.endswith(".npz"):
+                continue
+            full_path = os.path.join(cache_dir, name)
+            try:
+                st = os.stat(full_path)
+                entries.append((st.st_mtime, st.st_size, full_path))
+                total_size += st.st_size
+            except OSError:
+                continue
+        if total_size <= max_bytes:
+            return
+        entries.sort(key=lambda item: item[0])
+        for _mtime, size, path in entries:
+            if total_size <= max_bytes:
+                break
+            try:
+                os.remove(path)
+                total_size -= size
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _save_waveform_cache(cache_path: str, data: WaveformData):
+    cache_dir = os.path.dirname(cache_path)
+    tmp_path = ""
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        payload: dict[str, np.ndarray] = {
+            "version": np.array(WAVEFORM_CACHE_VERSION, dtype=np.int32),
+            "sample_rate": np.array(data.sample_rate, dtype=np.int32),
+            "peak_abs": np.array(data.peak_abs, dtype=np.float64),
+            "samples": data.samples,
+            "bucket_sizes": np.array([b for b, _, _ in data.levels], dtype=np.int32),
+        }
+        for idx, (_b_size, mins, maxs) in enumerate(data.levels):
+            payload[f"min_{idx}"] = mins
+            payload[f"max_{idx}"] = maxs
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_wf_", suffix=".npz", dir=cache_dir)
+        os.close(fd)
+        np.savez(tmp_path, **payload)
+        os.replace(tmp_path, cache_path)
+        tmp_path = ""
+        _evict_waveform_cache(cache_dir)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+class WaveformWorker(QThread):
+    waveform_progress = pyqtSignal(int, object)
+    waveform_ready = pyqtSignal(int, object)
+    waveform_failed = pyqtSignal(int, str, str)
+
+    def __init__(self, request_id: int, filepath: str, sample_rate: int = 1000, parent=None):
+        super().__init__(parent)
+        self.request_id = request_id
+        self.filepath = filepath
+        self.sample_rate = sample_rate
+        self._cancelled = False
+        self._proc: subprocess.Popen | None = None
+
+    def cancel(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def run(self):
+        cache_path = _get_waveform_cache_path(self.filepath, self.sample_rate)
+        if cache_path:
+            cached = _load_waveform_cache(cache_path, self.sample_rate)
+            if cached is not None and not self._cancelled:
+                self.waveform_ready.emit(self.request_id, cached)
+                return
+
+        cmd = [
+            "ffmpeg", "-v", "error",
+            "-i", self.filepath,
+            "-vn",
+            "-ac", "1",
+            "-ar", str(self.sample_rate),
+            "-f", "s16le",
+            "-"
+        ]
+        stderr_file = tempfile.TemporaryFile()
+        sample_chunks: list[np.ndarray] = []
+        running_peak = 1.0
+        leftover = b""
+        last_emit = time.monotonic()
+        dirty = False
+
+        try:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file
+                )
+                self._proc = proc
+            except FileNotFoundError:
+                if not self._cancelled:
+                    self.waveform_failed.emit(
+                        self.request_id,
+                        "FFmpeg Missing",
+                        "Could not find 'ffmpeg' in system PATH."
+                    )
+                return
+            except OSError as e:
+                if not self._cancelled:
+                    self.waveform_failed.emit(
+                        self.request_id,
+                        "Audio Extraction Failed",
+                        f"FFmpeg error:\n{e}"
+                    )
+                return
+
+            try:
+                assert proc.stdout is not None
+                while not self._cancelled:
+                    chunk = proc.stdout.read(16384)
+                    if not chunk:
+                        break
+                    buf = leftover + chunk
+                    usable_len = len(buf) - (len(buf) % 2)
+                    leftover = buf[usable_len:]
+                    if usable_len > 0:
+                        arr = np.frombuffer(buf[:usable_len], dtype=np.int16).copy()
+                        sample_chunks.append(arr)
+                        c_peak = float(max(abs(int(arr.min())), abs(int(arr.max()))))
+                        if c_peak > running_peak:
+                            running_peak = c_peak
+                        dirty = True
+
+                    now = time.monotonic()
+                    if dirty and (now - last_emit) >= 0.35 and not self._cancelled:
+                        partial_samples = (
+                            sample_chunks[0]
+                            if len(sample_chunks) == 1
+                            else np.concatenate(sample_chunks)
+                        )
+                        sample_chunks = [partial_samples]
+                        partial_data = build_waveform_pyramid(
+                            partial_samples,
+                            self.sample_rate,
+                            peak_abs=running_peak
+                        )
+                        if not self._cancelled:
+                            self.waveform_progress.emit(self.request_id, partial_data)
+                        last_emit = now
+                        dirty = False
+
+                if self._cancelled:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    proc.wait()
+                    return
+
+                ret = proc.wait()
+                if ret != 0:
+                    stderr_file.seek(0)
+                    err_msg = stderr_file.read().decode("utf-8", errors="ignore").strip() or f"Exit code {ret}"
+                    self.waveform_failed.emit(
+                        self.request_id,
+                        "Audio Extraction Failed",
+                        f"FFmpeg error:\n{err_msg}"
+                    )
+                    return
+            finally:
+                self._proc = None
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+        finally:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+
+        if not sample_chunks:
+            data = WaveformData(self.sample_rate, np.empty(0, dtype=np.int16), [], peak_abs=1.0)
+            if not self._cancelled:
+                self.waveform_ready.emit(self.request_id, data)
+            return
+
+        samples = (
+            sample_chunks[0]
+            if len(sample_chunks) == 1
+            else np.concatenate(sample_chunks)
+        )
+        data = build_waveform_pyramid(samples, self.sample_rate, peak_abs=running_peak)
+        if cache_path and not self._cancelled:
+            _save_waveform_cache(cache_path, data)
+        if not self._cancelled:
+            self.waveform_ready.emit(self.request_id, data)
+
+
+class SubtitleOverviewItem(pg.GraphicsObject):
+    """Lightweight overview renderer for subtitle intervals when zoomed far out."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._starts = np.empty(0, dtype=np.float64)
+        self._ends = np.empty(0, dtype=np.float64)
+        self._max_dur = 0.0
+        self._bounding_rect = QRectF(0.0, -1.05, 1.0, 2.1)
+        self._fill_brush = QBrush(QColor(33, 150, 243, 55))
+        self._edge_pen = pg.mkPen("#2196f3", width=1)
+        self.setZValue(1)
+        self.setVisible(False)
+
+    def set_subtitles(self, subtitles: list[dict]):
+        self.prepareGeometryChange()
+        if not subtitles:
+            self._starts = np.empty(0, dtype=np.float64)
+            self._ends = np.empty(0, dtype=np.float64)
+            self._max_dur = 0.0
+            self._bounding_rect = QRectF(0.0, -1.05, 1.0, 2.1)
+            self.update()
+            return
+
+        ordered = sorted((float(s["start"]), float(s["end"])) for s in subtitles)
+        self._starts = np.array([s for s, _ in ordered], dtype=np.float64)
+        self._ends = np.array([e for _, e in ordered], dtype=np.float64)
+        self._max_dur = float(np.max(np.maximum(0.0, self._ends - self._starts)))
+        total_end = float(np.max(self._ends))
+        self._bounding_rect = QRectF(0.0, -1.05, max(1.0, total_end), 2.1)
+        self.update()
+
+    def boundingRect(self) -> QRectF:
+        return self._bounding_rect
+
+    def paint(self, painter, option, widget=None):
+        if self._starts.size == 0:
+            return
+        vb = self.getViewBox()
+        if vb is not None:
+            x_min, x_max = vb.viewRange()[0]
+            px_w = max(1.0, float(vb.width()))
+        else:
+            x_min = option.exposedRect.left()
+            x_max = option.exposedRect.right()
+            px_w = 1000.0
+
+        min_sec_w = (x_max - x_min) / px_w
+        lo = int(np.searchsorted(self._starts, x_min - self._max_dur, side="left"))
+        hi = int(np.searchsorted(self._starts, x_max, side="right"))
+        if hi <= lo:
+            return
+
+        painter.setPen(self._edge_pen)
+        painter.setBrush(self._fill_brush)
+
+        for i in range(lo, hi):
+            s = float(self._starts[i])
+            e = float(self._ends[i])
+            if e < x_min:
+                continue
+            w = max(e - s, min_sec_w)
+            painter.drawRect(QRectF(s, -1.05, w, 2.1))
+
+
+# --- libmpv Video Widget & Player Adapter (with QMediaPlayer fallback) ---
+
+def _mpv_get_proc_address(_ctx, name) -> int:
+    gl_ctx = QOpenGLContext.currentContext()
+    if gl_ctx is None:
+        return 0
+    proc_name = name if isinstance(name, bytes) else str(name).encode("utf-8")
+    addr = gl_ctx.getProcAddress(proc_name)
+    return int(addr) if addr else 0
+
+
+class MpvVideoWidget(QOpenGLWidget):
+    _frame_needed = pyqtSignal()
+
+    def __init__(self, mpv_instance, parent=None):
+        super().__init__(parent)
+        self._mpv = mpv_instance
+        self._render_ctx = None
+        self._gl_proc_fn = None
+        self._frame_needed.connect(self.update, Qt.ConnectionType.QueuedConnection)
+
+    def _on_mpv_update(self):
+        self._frame_needed.emit()
+
+    def initializeGL(self):
+        if self._mpv is None or self._render_ctx is not None:
+            return
+        self._gl_proc_fn = mpv.MpvGlGetProcAddressFn(_mpv_get_proc_address)
+        self._render_ctx = mpv.MpvRenderContext(
+            self._mpv,
+            "opengl",
+            opengl_init_params={"get_proc_address": self._gl_proc_fn},
+        )
+        self._render_ctx.update_cb = self._on_mpv_update
+
+    def paintGL(self):
+        if self._render_ctx is not None:
+            dpr = self.devicePixelRatioF()
+            w = max(1, int(round(self.width() * dpr)))
+            h = max(1, int(round(self.height() * dpr)))
+            self._render_ctx.render(
+                flip_y=True,
+                opengl_fbo={"fbo": int(self.defaultFramebufferObject()), "w": w, "h": h},
+            )
+
+    def shutdown(self):
+        if self._render_ctx is not None:
+            self._render_ctx.update_cb = None
+            self.makeCurrent()
+            try:
+                self._render_ctx.free()
+            finally:
+                self.doneCurrent()
+            self._render_ctx = None
+
+
+class MpvPlayerAdapter(QObject):
+    """QMediaPlayer-compatible adapter backed by libmpv."""
+
+    positionChanged = pyqtSignal(int)
+    durationChanged = pyqtSignal(int)
+    playbackStateChanged = pyqtSignal(object)
+
+    _raw_pos_changed = pyqtSignal(int)
+    _raw_duration_changed = pyqtSignal(int)
+    _raw_pause_changed = pyqtSignal(bool)
+    _raw_eof_changed = pyqtSignal(bool)
+    _raw_idle_changed = pyqtSignal(bool)
+    _raw_seeking_changed = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        if not HAS_MPV:
+            raise RuntimeError("python-mpv / libmpv is not available.")
+
+        # QApplication resets LC_NUMERIC to the system locale on Linux;
+        # libmpv requires LC_NUMERIC="C" when mpv.MPV() is initialized.
+        try:
+            locale.setlocale(locale.LC_NUMERIC, "C")
+        except Exception:
+            pass
+
+        self._mpv = mpv.MPV(
+            vo="libmpv",
+            hwdec="auto-safe",
+            keep_open="yes",
+            hr_seek="yes",
+            cache="yes",
+            demuxer_max_bytes="128MiB",
+            demuxer_max_back_bytes="64MiB",
+            audio_stream_silence="yes",
+            audio_pitch_correction="yes",
+            ytdl=False,
+            osc=False,
+            osd_level=0,
+            input_default_bindings=False,
+            input_vo_keyboard=False,
+        )
+        self.video_widget = MpvVideoWidget(self._mpv)
+
+        self._position_ms = 0
+        self._duration_ms = 0
+        self._has_source = False
+        self._paused = True
+        self._eof = False
+        self._idle = True
+        self._playback_state = QMediaPlayer.PlaybackState.StoppedState
+        self._shutting_down = False
+        self._seeking_in_flight = False
+        self._seek_target_ms = 0
+        self._seek_guard_until = 0.0
+
+        self._raw_pos_changed.connect(self._handle_pos_changed)
+        self._raw_duration_changed.connect(self._handle_duration_changed)
+        self._raw_pause_changed.connect(self._handle_pause_changed)
+        self._raw_eof_changed.connect(self._handle_eof_changed)
+        self._raw_idle_changed.connect(self._handle_idle_changed)
+        self._raw_seeking_changed.connect(self._handle_seeking_changed)
+
+        self._mpv.observe_property("time-pos", self._observe_time_pos)
+        self._mpv.observe_property("duration", self._observe_duration)
+        self._mpv.observe_property("pause", self._observe_pause)
+        self._mpv.observe_property("eof-reached", self._observe_eof)
+        self._mpv.observe_property("idle-active", self._observe_idle)
+        self._mpv.observe_property("seeking", self._observe_seeking)
+
+    def _observe_time_pos(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_pos_changed.emit(max(0, int(round(float(value) * 1000.0))))
+
+    def _observe_duration(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_duration_changed.emit(max(0, int(round(float(value) * 1000.0))))
+
+    def _observe_pause(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_pause_changed.emit(bool(value))
+
+    def _observe_eof(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_eof_changed.emit(bool(value))
+
+    def _observe_idle(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_idle_changed.emit(bool(value))
+
+    def _observe_seeking(self, _name, value):
+        if value is not None and not self._shutting_down:
+            self._raw_seeking_changed.emit(bool(value))
+
+    def _handle_seeking_changed(self, seeking: bool):
+        if self._shutting_down:
+            return
+        if not seeking:
+            self._seeking_in_flight = False
+            self._seek_guard_until = 0.0
+
+    def _handle_pos_changed(self, ms: int):
+        if self._shutting_down:
+            return
+        if self._seeking_in_flight and time.monotonic() < self._seek_guard_until:
+            if abs(ms - self._seek_target_ms) > 120:
+                return
+            self._seeking_in_flight = False
+            self._seek_guard_until = 0.0
+        self._position_ms = ms
+        self.positionChanged.emit(ms)
+
+    def _handle_duration_changed(self, ms: int):
+        if self._shutting_down:
+            return
+        self._duration_ms = ms
+        self.durationChanged.emit(ms)
+
+    def _handle_pause_changed(self, paused: bool):
+        self._paused = paused
+        self._recompute_playback_state()
+
+    def _handle_eof_changed(self, eof: bool):
+        self._eof = eof
+        self._recompute_playback_state()
+
+    def _handle_idle_changed(self, idle: bool):
+        self._idle = idle
+        self._recompute_playback_state()
+
+    def _recompute_playback_state(self):
+        if self._shutting_down:
+            return
+        if not self._has_source or self._idle:
+            new_state = QMediaPlayer.PlaybackState.StoppedState
+        elif self._paused or self._eof:
+            new_state = QMediaPlayer.PlaybackState.PausedState
+        else:
+            new_state = QMediaPlayer.PlaybackState.PlayingState
+
+        if new_state != self._playback_state:
+            self._playback_state = new_state
+            self.playbackStateChanged.emit(new_state)
+
+    def setSource(self, url: QUrl):
+        path = url.toLocalFile() if url.isLocalFile() else url.toString()
+        self._has_source = bool(path)
+        self._position_ms = 0
+        self._duration_ms = 0
+        self._paused = True
+        self._eof = False
+        self._idle = not self._has_source
+        self._seeking_in_flight = False
+        self._seek_target_ms = 0
+        self._seek_guard_until = 0.0
+        self._mpv.pause = True
+        if path:
+            self._mpv.play(path)
+        else:
+            self._mpv.stop()
+        self._recompute_playback_state()
+
+    def play(self):
+        if not self._has_source:
+            return
+        if self._eof:
+            self._eof = False
+            self._position_ms = 0
+            self._seek_target_ms = 0
+            self._seeking_in_flight = True
+            self._seek_guard_until = time.monotonic() + 0.25
+            try:
+                self._mpv.seek(0, reference="absolute", precision="exact")
+            except Exception:
+                self._seeking_in_flight = False
+        self._paused = False
+        self._mpv.pause = False
+        self._recompute_playback_state()
+
+    def pause(self):
+        self._paused = True
+        self._mpv.pause = True
+        self._recompute_playback_state()
+
+    def position(self) -> int:
+        return self._position_ms
+
+    def setPosition(self, ms: int, exact: bool = True):
+        if not self._has_source:
+            return
+        sec = max(0.0, ms / 1000.0)
+        target_ms = int(round(sec * 1000.0))
+        self._position_ms = target_ms
+        self._eof = False
+        self._seek_target_ms = target_ms
+        self._seeking_in_flight = True
+        self._seek_guard_until = time.monotonic() + 0.25
+        precision = "exact" if exact else "keyframes"
+        try:
+            self._mpv.seek(sec, reference="absolute", precision=precision)
+        except Exception:
+            self._seeking_in_flight = False
+
+    def playbackState(self) -> QMediaPlayer.PlaybackState:
+        return self._playback_state
+
+    def setPlaybackRate(self, rate: float):
+        self._mpv.speed = max(0.25, min(4.0, float(rate)))
+
+    def shutdown(self):
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        try:
+            self.video_widget.shutdown()
+        finally:
+            try:
+                self._mpv.terminate()
+            except Exception:
+                pass
+
+
+# --- Main Application ---
+
+class SubtitleEditor(QMainWindow):
+    MAX_HISTORY = 100
+    MAX_INTERACTIVE_REGIONS = 80
+    DEFAULT_WAVEFORM_TITLE = (
+        "Audio Waveform (Click or drag red line to seek · Click near blue line to snap · Drag blue line to re-time)"
+    )
+    TABLE_COLUMNS = ["Start (s)", "End (s)", "Subtitle Text", "Translation"]
+    DEFAULT_VISIBLE_COLUMNS = [True, True, True, False]  # Translation hidden by default
+
+    def __init__(self):
+        super().__init__()
+        self._player_backend_name = "QtMultimedia"
+        self.resize(1100, 760)
+
+        self.subtitles: list[dict] = []
+        self._active_regions: dict[int, pg.LinearRegionItem] = {}
+        self._sorted_intervals: list[tuple[float, float, int]] = []
+        self._sorted_starts: list[float] = []
+        self._max_sub_duration: float = 0.0
+        self._dragging_region_idx: int | None = None
+
+        self.media_path: str = ""
+        self._updating_ui = False
+        self._duration_sec = 0.0
+        self._active_row = -1
+        self._last_pos_sec = 0.0
+        self._snap_radius_px: float = 10.0
+
+        # Playhead scrubbing & 60 Hz interpolation state
+        self._dragging_playhead = False
+        self._last_scrub_seek_at = 0.0
+        self._anchor_pos_sec = 0.0
+        self._anchor_time = time.monotonic()
+        self._playhead_timer = QTimer(self)
+        self._playhead_timer.setInterval(16)
+        self._playhead_timer.timeout.connect(self._on_playhead_timer_tick)
+
+        # Waveform state
+        self._waveform_data: WaveformData | None = None
+        self._waveform_duration_sec: float = 0.0
+        self._waveform_slice_cache: tuple[float, float, float, int] | None = None
+        self._waveform_worker: WaveformWorker | None = None
+        self._retiring_waveform_workers: set[WaveformWorker] = set()
+        self._waveform_request_id: int = 0
+        self._reset_view_on_waveform: bool = False
+
+        # Project language metadata
+        self.source_lang: str = ""
+        self.translation_lang: str = ""
+
+        # Undo / Redo state
+        self._undo_stack: list[list[dict]] = []
+        self._redo_stack: list[list[dict]] = []
+        self._drag_start_snapshot: list[dict] | None = None
+        self._column_actions: list[QAction] = []
+        self._export_worker: AudioExportWorker | None = None
+
+        self._init_player()
+        self.setWindowTitle(f"Subtitle Editor (PyQt6 + PyQtGraph + FFmpeg + {self._player_backend_name})")
+        self._init_menu()
+        self._init_ui()
+        self._apply_theme_styles()
+        self._update_undo_redo_actions()
+        self._update_language_menu_label()
+
+        app = QApplication.instance()
+        app.installEventFilter(self)
+        app.paletteChanged.connect(self._apply_theme_styles)
+
+    def _apply_theme_styles(self):
+        colors = get_theme_colors()
+        apply_table_theme(self.table)
+        self.time_label.setStyleSheet(
+            f"font-family: monospace; font-size: 13px; color: {colors['muted_text']};"
+        )
+        self.lbl_find_count.setStyleSheet(
+            f"color: {colors['muted_text']}; font-size: 12px; min-width: 42px;"
+        )
+        if 0 <= self._active_row < self.table.rowCount():
+            row = self._active_row
+            self._active_row = -1
+            self._highlight_active_row(row)
+
+    def _init_player(self):
+        if HAS_MPV:
+            try:
+                adapter = MpvPlayerAdapter(parent=self)
+                self.player = adapter
+                self.video_widget = adapter.video_widget
+                self._player_backend_name = "libmpv"
+                self.player.positionChanged.connect(self._on_position_changed)
+                self.player.durationChanged.connect(self._on_duration_changed)
+                self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+                return
+            except Exception:
+                pass
+
+        self.player = QMediaPlayer()
+        self.audio_output = QAudioOutput()
+        self.player.setAudioOutput(self.audio_output)
+        self.video_widget = QVideoWidget()
+        self.player.setVideoOutput(self.video_widget)
+        self._player_backend_name = "QtMultimedia"
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+
+    def _init_menu(self):
+        # --- File Menu ---
+        file_menu = self.menuBar().addMenu("&File")
+
+        act_open_srt = QAction("Import SRT / JSON...", self)
+        act_open_srt.setShortcut(QKeySequence("Ctrl+O"))
+        act_open_srt.triggered.connect(self.load_srt)
+
+        act_open_translation = QAction("Import Translation SRT...", self)
+        act_open_translation.triggered.connect(self.load_translation_srt)
+
+        act_open_media = QAction("Open Video / Audio...", self)
+        act_open_media.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_open_media.triggered.connect(self.load_media)
+
+        self.act_set_languages = QAction("Set Languages...", self)
+        self.act_set_languages.triggered.connect(self.configure_languages)
+
+        act_save_srt = QAction("Export SRT...", self)
+        act_save_srt.setShortcut(QKeySequence("Ctrl+S"))
+        act_save_srt.triggered.connect(self.save_srt)
+
+        act_save_json = QAction("Export JSON...", self)
+        act_save_json.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        act_save_json.triggered.connect(self.save_json)
+
+        act_export_audio = QAction("Export Audio Clips...", self)
+        act_export_audio.triggered.connect(self.export_audio_clips)
+
+        file_menu.addAction(act_open_srt)
+        file_menu.addAction(act_open_translation)
+        file_menu.addAction(act_open_media)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_set_languages)
+        file_menu.addSeparator()
+        file_menu.addAction(act_save_srt)
+        file_menu.addAction(act_save_json)
+        file_menu.addAction(act_export_audio)
+
+        # --- Edit Menu ---
+        edit_menu = self.menuBar().addMenu("&Edit")
+
+        self.act_undo = QAction("Undo", self)
+        self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
+        self.act_undo.triggered.connect(self.undo)
+
+        self.act_redo = QAction("Redo", self)
+        self.act_redo.setShortcuts([
+            QKeySequence.StandardKey.Redo,
+            QKeySequence("Ctrl+Y"),
+            QKeySequence("Ctrl+Shift+Z")
+        ])
+        self.act_redo.triggered.connect(self.redo)
+
+        act_find = QAction("Find && Replace...", self)
+        act_find.setShortcuts([
+            QKeySequence.StandardKey.Find,
+            QKeySequence("Ctrl+H")
+        ])
+        act_find.triggered.connect(self.show_find_bar)
+
+        edit_menu.addAction(self.act_undo)
+        edit_menu.addAction(self.act_redo)
+        edit_menu.addSeparator()
+        edit_menu.addAction(act_find)
+
+        # --- View Menu (Organized by UI Pane) ---
+        view_menu = self.menuBar().addMenu("&View")
+
+        # 1. Left Pane: Preview Pane
+        preview_menu = view_menu.addMenu("Preview Pane")
+
+        self.act_preview_translation = QAction("Show Translation in Preview", self)
+        self.act_preview_translation.setCheckable(True)
+        self.act_preview_translation.setChecked(False)
+        self.act_preview_translation.setToolTip("Display the translation on a second line in the preview overlay")
+        self.act_preview_translation.toggled.connect(
+            lambda _checked: self._on_position_changed(self.player.position())
+        )
+        preview_menu.addAction(self.act_preview_translation)
+
+        # 2. Right Pane: Subtitle Table
+        table_menu = view_menu.addMenu("Subtitle Table")
+
+        self.act_word_wrap = QAction("Word Wrap", self)
+        self.act_word_wrap.setCheckable(True)
+        self.act_word_wrap.setChecked(True)
+        self.act_word_wrap.setToolTip("Wrap long subtitle lines across multiple lines inside table cells")
+        self.act_word_wrap.toggled.connect(self.set_table_word_wrap)
+        table_menu.addAction(self.act_word_wrap)
+
+        columns_menu = table_menu.addMenu("Columns")
+        self._column_actions = []
+        for col_idx, (col_name, default_vis) in enumerate(zip(self.TABLE_COLUMNS, self.DEFAULT_VISIBLE_COLUMNS)):
+            act_col = QAction(col_name, self)
+            act_col.setCheckable(True)
+            act_col.setChecked(default_vis)
+            act_col.toggled.connect(
+                lambda checked, idx=col_idx: self.set_column_visible(idx, checked)
+            )
+            columns_menu.addAction(act_col)
+            self._column_actions.append(act_col)
+
+        # 3. Bottom Pane: Waveform Timeline
+        waveform_menu = view_menu.addMenu("Waveform Timeline")
+
+        self.act_snap = QAction("Snap to Boundaries", self)
+        self.act_snap.setCheckable(True)
+        self.act_snap.setChecked(True)
+        self.act_snap.setToolTip("Snap playhead to start/end lines when clicking near them on the waveform")
+
+        self.act_snap_radius = QAction(f"Snap Radius ({int(self._snap_radius_px)} px)...", self)
+        self.act_snap_radius.triggered.connect(self.configure_snap_radius)
+
+        waveform_menu.addAction(self.act_snap)
+        waveform_menu.addAction(self.act_snap_radius)
+
+        # --- Tools Menu ---
+        tools_menu = self.menuBar().addMenu("&Tools")
+
+        act_merge_short = QAction("Merge short lines...", self)
+        act_merge_short.triggered.connect(self.open_merge_short_lines_dialog)
+
+        tools_menu.addAction(act_merge_short)
+
+    def _update_language_menu_label(self):
+        src = self.source_lang or "unset"
+        tr = self.translation_lang or "unset"
+        self.act_set_languages.setText(f"Set Languages ({src} → {tr})...")
+
+    def configure_languages(self) -> bool:
+        dlg = LanguageMetadataDialog(self.source_lang, self.translation_lang, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.source_lang, self.translation_lang = dlg.get_languages()
+            self._update_language_menu_label()
+            return True
+        return False
+
+    def set_table_word_wrap(self, enabled: bool):
+        self.table.setWordWrap(enabled)
+        self.table.resizeRowsToContents()
+
+    def set_column_visible(self, col_idx: int, visible: bool):
+        if not visible:
+            visible_count = sum(
+                not self.table.isColumnHidden(c) for c in range(len(self.TABLE_COLUMNS))
+            )
+            if visible_count <= 1 and not self.table.isColumnHidden(col_idx):
+                act = self._column_actions[col_idx]
+                act.blockSignals(True)
+                act.setChecked(True)
+                act.blockSignals(False)
+                return
+
+        self.table.setColumnHidden(col_idx, not visible)
+        if self.act_word_wrap.isChecked():
+            self.table.resizeRowsToContents()
+
+    def _on_table_header_context_menu(self, pos):
+        menu = QMenu(self)
+        for act in self._column_actions:
+            menu.addAction(act)
+        menu.addSeparator()
+        menu.addAction(self.act_word_wrap)
+        menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
+
+    def configure_snap_radius(self):
+        val, ok = QInputDialog.getInt(
+            self,
+            "Snap Radius",
+            "Boundary snap distance (pixels):",
+            value=int(round(self._snap_radius_px)),
+            min=1,
+            max=50,
+            step=1
+        )
+        if ok:
+            self._snap_radius_px = float(val)
+            self.act_snap_radius.setText(f"Snap Radius ({val} px)...")
+            self.act_snap.setChecked(True)
+
+    def _init_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(8)
+
+        # Upper Splitter: Left (Media + Transport) | Right (Subtitle List + Table Actions)
+        top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        top_splitter.setChildrenCollapsible(False)
+
+        # --- LEFT PANE: Video/Audio Preview + Subtitle Overlay + Transport Bar ---
+        left_pane = QWidget()
+        left_pane.setMinimumWidth(0)
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 4, 0)
+        left_layout.setSpacing(4)
+
+        self.media_stack = QStackedWidget()
+        self.media_stack.setMinimumWidth(0)
+
+        self.audio_placeholder = QLabel("Import an SRT / JSON (Ctrl+O) or open Video / Audio (Ctrl+Shift+O)")
+        self.audio_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.audio_placeholder.setWordWrap(True)
+        self.audio_placeholder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.audio_placeholder.setStyleSheet(
+            "background-color: #1e1e1e; color: #aaa; font-size: 14px; padding: 12px;"
+        )
+
+        self.media_stack.addWidget(self.video_widget)       # 0: video
+        self.media_stack.addWidget(self.audio_placeholder)  # 1: audio-only
+        self.media_stack.setCurrentIndex(1)
+
+        self.sub_preview = QLabel("")
+        self.sub_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_preview.setWordWrap(True)
+        self.sub_preview.setMinimumWidth(0)
+        self.sub_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.sub_preview.setFixedHeight(64)
+        self.sub_preview.setStyleSheet(
+            "background-color: #111; color: #ffeb3b; font-size: 15px; font-weight: bold; padding: 6px;"
+        )
+
+        # --- Transport Bar: [Prev] [Play/Pause] [Next] | Auto-Scroll | Auto-Pause | Speed | Clock ---
+        transport_bar = QHBoxLayout()
+        transport_bar.setContentsMargins(0, 4, 0, 2)
+        transport_bar.setSpacing(6)
+
+        self.btn_prev = QPushButton()
+        self.btn_prev.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipBackward))
+        self.btn_prev.setIconSize(QSize(16, 16))
+        self.btn_prev.setFixedSize(34, 32)
+        self.btn_prev.setToolTip("Previous Line / Restart Current Line ([)")
+        self.btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_prev.clicked.connect(self.prev_subtitle)
+
+        self.btn_play = QPushButton()
+        self.btn_play.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+        self.btn_play.setIconSize(QSize(18, 18))
+        self.btn_play.setFixedSize(46, 32)
+        self.btn_play.setToolTip("Play / Pause (Space)")
+        self.btn_play.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_play.setStyleSheet(
+            "QPushButton { background-color: #2196f3; border: none; border-radius: 4px; }"
+            "QPushButton:hover { background-color: #1e88e5; }"
+            "QPushButton:pressed { background-color: #1565c0; }"
+        )
+        self.btn_play.clicked.connect(self.toggle_play)
+
+        self.btn_next = QPushButton()
+        self.btn_next.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipForward))
+        self.btn_next.setIconSize(QSize(16, 16))
+        self.btn_next.setFixedSize(34, 32)
+        self.btn_next.setToolTip("Next Subtitle Line (])")
+        self.btn_next.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_next.clicked.connect(self.next_subtitle)
+
+        self.chk_auto_scroll = QCheckBox("Auto-Scroll")
+        self.chk_auto_scroll.setChecked(True)
+        self.chk_auto_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_auto_scroll.setToolTip("Follow the playhead automatically in the waveform and subtitle table")
+
+        self.chk_auto_pause = QCheckBox("Auto-Pause")
+        self.chk_auto_pause.setChecked(False)
+        self.chk_auto_pause.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_auto_pause.setToolTip("Pause playback automatically at the end of each subtitle line")
+
+        self.combo_speed = QComboBox()
+        self.combo_speed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.combo_speed.setToolTip("Playback Speed")
+        for rate in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
+            self.combo_speed.addItem(f"{rate:g}x", rate)
+        self.combo_speed.setCurrentIndex(2)  # 1.0x
+        self.combo_speed.currentIndexChanged.connect(
+            lambda _idx: self.player.setPlaybackRate(float(self.combo_speed.currentData()))
+        )
+
+        self.time_label = QLabel("00:00.00 / 00:00.00")
+
+        transport_bar.addWidget(self.btn_prev)
+        transport_bar.addWidget(self.btn_play)
+        transport_bar.addWidget(self.btn_next)
+        transport_bar.addSpacing(8)
+        transport_bar.addWidget(self.chk_auto_scroll)
+        transport_bar.addSpacing(4)
+        transport_bar.addWidget(self.chk_auto_pause)
+        transport_bar.addSpacing(4)
+        transport_bar.addWidget(self.combo_speed)
+        transport_bar.addStretch()
+        transport_bar.addWidget(self.time_label)
+
+        left_layout.addWidget(self.media_stack, stretch=1)
+        left_layout.addWidget(self.sub_preview)
+        left_layout.addLayout(transport_bar)
+
+        # --- RIGHT PANE: Contextual Subtitle Actions + Find/Replace + Table ---
+        right_pane = QWidget()
+        right_pane.setMinimumWidth(0)
+        right_layout = QVBoxLayout(right_pane)
+        right_layout.setContentsMargins(4, 0, 0, 0)
+        right_layout.setSpacing(4)
+
+        sub_toolbar = QHBoxLayout()
+        btn_add_sub = QPushButton("+ Add at Playhead")
+        btn_del_sub = QPushButton("- Delete Selected")
+        btn_add_sub.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_del_sub.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        btn_add_sub.clicked.connect(self.add_subtitle)
+        btn_del_sub.clicked.connect(self.delete_subtitle)
+
+        sub_toolbar.addWidget(btn_add_sub)
+        sub_toolbar.addWidget(btn_del_sub)
+        sub_toolbar.addStretch()
+
+        # Collapsible Find & Replace Bar (opened via Edit -> Find & Replace... / Ctrl+F)
+        self.find_bar = QFrame()
+        self.find_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        self.find_bar.setVisible(False)
+        find_bar_layout = QVBoxLayout(self.find_bar)
+        find_bar_layout.setContentsMargins(6, 6, 6, 6)
+        find_bar_layout.setSpacing(4)
+
+        find_row = QHBoxLayout()
+        find_row.setSpacing(4)
+        self.input_find = QLineEdit()
+        self.input_find.setPlaceholderText("Find text...")
+        self.input_find.textChanged.connect(self._on_find_text_changed)
+        self.input_find.returnPressed.connect(self.find_next)
+
+        self.chk_match_case = QCheckBox("Aa")
+        self.chk_match_case.setToolTip("Match Case")
+        self.chk_match_case.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_match_case.toggled.connect(self._on_find_text_changed)
+
+        self.lbl_find_count = QLabel("0 / 0")
+        self.lbl_find_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        btn_find_prev = QPushButton("Prev")
+        btn_find_next = QPushButton("Next")
+        btn_close_find = QPushButton("×")
+        btn_close_find.setFixedWidth(26)
+        btn_close_find.setToolTip("Close Find & Replace (Esc)")
+
+        for btn in (btn_find_prev, btn_find_next, btn_close_find):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        btn_find_prev.clicked.connect(self.find_prev)
+        btn_find_next.clicked.connect(self.find_next)
+        btn_close_find.clicked.connect(self.hide_find_bar)
+
+        find_row.addWidget(self.input_find, stretch=1)
+        find_row.addWidget(self.chk_match_case)
+        find_row.addWidget(self.lbl_find_count)
+        find_row.addWidget(btn_find_prev)
+        find_row.addWidget(btn_find_next)
+        find_row.addWidget(btn_close_find)
+
+        replace_row = QHBoxLayout()
+        replace_row.setSpacing(4)
+        self.input_replace = QLineEdit()
+        self.input_replace.setPlaceholderText("Replace with...")
+        self.input_replace.returnPressed.connect(self.replace_current)
+
+        btn_replace = QPushButton("Replace")
+        btn_replace_all = QPushButton("Replace All")
+        btn_replace.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_replace_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        btn_replace.clicked.connect(self.replace_current)
+        btn_replace_all.clicked.connect(self.replace_all)
+
+        replace_row.addWidget(self.input_replace, stretch=1)
+        replace_row.addWidget(btn_replace)
+        replace_row.addWidget(btn_replace_all)
+
+        find_bar_layout.addLayout(find_row)
+        find_bar_layout.addLayout(replace_row)
+
+        self.table = QTableWidget(0, len(self.TABLE_COLUMNS))
+        self.table.setHorizontalHeaderLabels(self.TABLE_COLUMNS)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._on_table_header_context_menu)
+
+        for col_idx, default_vis in enumerate(self.DEFAULT_VISIBLE_COLUMNS):
+            self.table.setColumnHidden(col_idx, not default_vis)
+
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setWordWrap(self.act_word_wrap.isChecked())
+        self.table.cellChanged.connect(self._on_table_cell_changed)
+        self.table.cellClicked.connect(self._on_table_row_clicked)
+
+        right_layout.addLayout(sub_toolbar)
+        right_layout.addWidget(self.find_bar)
+        right_layout.addWidget(self.table, stretch=1)
+
+        top_splitter.addWidget(left_pane)
+        top_splitter.addWidget(right_pane)
+        top_splitter.setSizes([560, 540])
+
+        main_layout.addWidget(top_splitter, stretch=3)
+
+        # --- BOTTOM PANE: Waveform Timeline ---
+        pg.setConfigOptions(antialias=False)
+        self.plot_widget = pg.PlotWidget(title=self.DEFAULT_WAVEFORM_TITLE)
+        self.plot_widget.setLabel("bottom", "Time", units="s")
+        self.plot_widget.hideAxis("left")
+        self.plot_widget.setMouseEnabled(x=True, y=False)
+        self.plot_widget.enableAutoRange(x=False, y=False)
+        self.plot_widget.setYRange(-1.05, 1.05)
+
+        self.plot_widget.viewport().installEventFilter(self)
+
+        self.waveform_curve = self.plot_widget.plot(pen=pg.mkPen("#4caf50", width=1))
+        self.waveform_curve.setZValue(0)
+
+        self.subtitle_overview = SubtitleOverviewItem()
+        self.plot_widget.addItem(self.subtitle_overview)
+
+        self.playhead = pg.InfiniteLine(
+            pos=0,
+            angle=90,
+            movable=True,
+            bounds=[0.0, None],
+            pen=pg.mkPen("#ff5252", width=2),
+            hoverPen=pg.mkPen("#ff8a80", width=4),
+        )
+        self.playhead.setZValue(10)
+        self.playhead.sigDragged.connect(self._on_playhead_dragged)
+        self.playhead.sigPositionChangeFinished.connect(self._on_playhead_drag_finished)
+        self.plot_widget.addItem(self.playhead)
+        self.plot_widget.getViewBox().sigXRangeChanged.connect(self._on_waveform_range_changed)
+        self.plot_widget.scene().sigMouseClicked.connect(self._on_waveform_clicked)
+
+        main_layout.addWidget(self.plot_widget, stretch=1)
+
+    # --- Tools: Merge Short Lines Dialog ---
+
+    def open_merge_short_lines_dialog(self):
+        if len(self.subtitles) < 2:
+            QMessageBox.information(
+                self, "Merge Short Lines", "Load or create at least 2 subtitle lines first."
+            )
+            return
+
+        dlg = MergeShortLinesDialog(self.subtitles, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if dlg.merged_result != self.subtitles:
+                self._push_undo_snapshot()
+                self.subtitles = dlg.merged_result
+                self._rebuild_table_and_regions()
+                self._update_find_counter()
+
+    # --- Find & Replace Logic ---
+
+    def show_find_bar(self):
+        self.find_bar.setVisible(True)
+        row = self.table.currentRow()
+        if not self.input_find.text() and 0 <= row < len(self.subtitles):
+            self.input_find.setText(self.subtitles[row]["text"])
+        self.input_find.setFocus()
+        self.input_find.selectAll()
+        self._update_find_counter()
+
+    def hide_find_bar(self):
+        self.find_bar.setVisible(False)
+        self.table.setFocus()
+
+    def _searchable_fields(self) -> tuple[str, ...]:
+        if not self.table.isColumnHidden(3):
+            return ("text", "translation")
+        return ("text",)
+
+    def _matching_rows(self) -> list[int]:
+        query = self.input_find.text()
+        if not query:
+            return []
+        fields = self._searchable_fields()
+        if self.chk_match_case.isChecked():
+            return [
+                i for i, sub in enumerate(self.subtitles)
+                if any(query in sub.get(f, "") for f in fields)
+            ]
+        q_lower = query.lower()
+        return [
+            i for i, sub in enumerate(self.subtitles)
+            if any(q_lower in sub.get(f, "").lower() for f in fields)
+        ]
+
+    def _update_find_counter(self):
+        matches = self._matching_rows()
+        if not matches:
+            self.lbl_find_count.setText("0 / 0")
+            return
+        cur_row = self.table.currentRow()
+        pos = (matches.index(cur_row) + 1) if cur_row in matches else 0
+        self.lbl_find_count.setText(f"{pos} / {len(matches)}")
+
+    def _select_match_row(self, row: int):
+        self.table.selectRow(row)
+        first_visible_col = next(
+            (c for c in range(len(self.TABLE_COLUMNS)) if not self.table.isColumnHidden(c)),
+            0
+        )
+        self.table.scrollToItem(
+            self.table.item(row, first_visible_col),
+            QAbstractItemView.ScrollHint.EnsureVisible
+        )
+        self._seek_to(self.subtitles[row]["start"])
+        self._update_find_counter()
+
+    def _on_find_text_changed(self):
+        matches = self._matching_rows()
+        if not matches:
+            self._update_find_counter()
+            return
+        cur_row = self.table.currentRow()
+        target = next((r for r in matches if r >= max(0, cur_row)), matches[0])
+        self._select_match_row(target)
+
+    def find_next(self):
+        matches = self._matching_rows()
+        if not matches:
+            self._update_find_counter()
+            return
+        cur_row = self.table.currentRow()
+        next_matches = [r for r in matches if r > cur_row]
+        target = next_matches[0] if next_matches else matches[0]
+        self._select_match_row(target)
+
+    def find_prev(self):
+        matches = self._matching_rows()
+        if not matches:
+            self._update_find_counter()
+            return
+        cur_row = self.table.currentRow()
+        prev_matches = [r for r in matches if r < cur_row]
+        target = prev_matches[-1] if prev_matches else matches[-1]
+        self._select_match_row(target)
+
+    def _replace_in_text(self, text: str, query: str, replacement: str) -> str:
+        if self.chk_match_case.isChecked():
+            return text.replace(query, replacement)
+        return re.sub(re.escape(query), lambda _: replacement, text, flags=re.IGNORECASE)
+
+    def replace_current(self):
+        query = self.input_find.text()
+        if not query:
+            return
+        matches = self._matching_rows()
+        if not matches:
+            return
+
+        cur_row = self.table.currentRow()
+        if cur_row not in matches:
+            self._select_match_row(matches[0])
+            return
+
+        replacement = self.input_replace.text()
+        fields = self._searchable_fields()
+        prev_snapshot = copy.deepcopy(self.subtitles)
+        changed = False
+
+        self._updating_ui = True
+        for field in fields:
+            old_val = self.subtitles[cur_row].get(field, "")
+            new_val = self._replace_in_text(old_val, query, replacement)
+            if new_val != old_val:
+                self.subtitles[cur_row][field] = new_val
+                col = 2 if field == "text" else 3
+                self.table.item(cur_row, col).setText(new_val)
+                changed = True
+        self._updating_ui = False
+
+        if changed:
+            self._push_undo_snapshot(prev_snapshot)
+            if self.act_word_wrap.isChecked():
+                self.table.resizeRowsToContents()
+            self._on_position_changed(self.player.position())
+
+        self.find_next()
+
+    def replace_all(self):
+        query = self.input_find.text()
+        if not query:
+            return
+        matches = self._matching_rows()
+        if not matches:
+            return
+
+        replacement = self.input_replace.text()
+        fields = self._searchable_fields()
+        prev_snapshot = copy.deepcopy(self.subtitles)
+        changed = False
+
+        self._updating_ui = True
+        for row in matches:
+            for field in fields:
+                old_val = self.subtitles[row].get(field, "")
+                new_val = self._replace_in_text(old_val, query, replacement)
+                if new_val != old_val:
+                    self.subtitles[row][field] = new_val
+                    col = 2 if field == "text" else 3
+                    self.table.item(row, col).setText(new_val)
+                    changed = True
+        self._updating_ui = False
+
+        if changed:
+            self._push_undo_snapshot(prev_snapshot)
+            if self.act_word_wrap.isChecked():
+                self.table.resizeRowsToContents()
+            self._on_position_changed(self.player.position())
+        self._update_find_counter()
+
+    # --- Undo / Redo History Management ---
+
+    def _push_undo_snapshot(self, snapshot: list[dict] | None = None):
+        state = copy.deepcopy(snapshot if snapshot is not None else self.subtitles)
+        if self._undo_stack and self._undo_stack[-1] == state:
+            return
+        self._undo_stack.append(state)
+        if len(self._undo_stack) > self.MAX_HISTORY:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._update_undo_redo_actions()
+
+    def _update_undo_redo_actions(self):
+        self.act_undo.setEnabled(len(self._undo_stack) > 0)
+        self.act_redo.setEnabled(len(self._redo_stack) > 0)
+
+    def _finish_table_edit(self):
+        if self.table.state() == QAbstractItemView.State.EditingState:
+            focus_widget = QApplication.focusWidget()
+            if focus_widget is not None and focus_widget is not self.table:
+                focus_widget.clearFocus()
+            self.table.setFocus()
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        self._finish_table_edit()
+
+        self._redo_stack.append(copy.deepcopy(self.subtitles))
+        self.subtitles = self._undo_stack.pop()
+        self._drag_start_snapshot = None
+        self._rebuild_table_and_regions()
+        self._update_undo_redo_actions()
+        self._update_find_counter()
+
+    def redo(self):
+        if not self._redo_stack:
+            return
+        self._finish_table_edit()
+
+        self._undo_stack.append(copy.deepcopy(self.subtitles))
+        self.subtitles = self._redo_stack.pop()
+        self._drag_start_snapshot = None
+        self._rebuild_table_and_regions()
+        self._update_undo_redo_actions()
+        self._update_find_counter()
+
+    # --- Global Shortcuts & Trackpad/Wheel Event Handling ---
+
+    def eventFilter(self, obj, event):
+        if obj is self.plot_widget.viewport():
+            if event.type() == QEvent.Type.Wheel:
+                self._handle_waveform_wheel(event)
+                return True
+            if event.type() == QEvent.Type.Resize:
+                self._update_waveform_slice(force=True)
+                self._sync_visible_regions()
+
+        if event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape and self.find_bar.isVisible():
+                self.hide_find_bar()
+                return True
+
+            focus_widget = QApplication.focusWidget()
+            if isinstance(focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                return super().eventFilter(obj, event)
+
+            key = event.key()
+            if key == Qt.Key.Key_Space:
+                if not event.isAutoRepeat():
+                    self.toggle_play()
+                return True
+            elif key == Qt.Key.Key_BracketLeft:
+                self.prev_subtitle()
+                return True
+            elif key == Qt.Key.Key_BracketRight:
+                self.next_subtitle()
+                return True
+
+        return super().eventFilter(obj, event)
+
+    def closeEvent(self, event):
+        self._playhead_timer.stop()
+        self._cancel_waveform_worker()
+        for worker in list(self._retiring_waveform_workers):
+            worker.cancel()
+            worker.wait(2000)
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.cancel()
+            self._export_worker.wait(2000)
+        if hasattr(self.player, "shutdown"):
+            self.player.shutdown()
+        super().closeEvent(event)
+
+    def _handle_waveform_wheel(self, event):
+        pixel_delta = event.pixelDelta()
+        angle_delta = event.angleDelta()
+
+        if not pixel_delta.isNull():
+            dx, dy = pixel_delta.x(), pixel_delta.y()
+            scale_unit = 150.0
+        else:
+            dx, dy = angle_delta.x(), angle_delta.y()
+            scale_unit = 120.0
+
+        if dx == 0 and dy == 0:
+            return
+
+        vb = self.plot_widget.getViewBox()
+        x_min, x_max = vb.viewRange()[0]
+        span = x_max - x_min
+        if span <= 0:
+            return
+
+        self._reset_view_on_waveform = False
+        if abs(dx) > abs(dy):
+            shift = -(dx / scale_unit) * (span * 0.25)
+            new_min = max(0.0, x_min + shift)
+            vb.setXRange(new_min, new_min + span, padding=0)
+            self._on_user_panned()
+        else:
+            step = dy / scale_unit
+            zoom_factor = 0.85 ** step
+            scene_pos = self.plot_widget.mapToScene(event.position().toPoint())
+            mouse_point = vb.mapSceneToView(scene_pos)
+            vb.scaleBy(x=zoom_factor, y=1.0, center=mouse_point)
+
+        event.accept()
+
+    # --- Media & FFmpeg Audio Extraction ---
+
+    def load_media(self):
+        file_filter = (
+            "Media Files (*.mp4 *.mkv *.mov *.avi *.webm *.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus);;"
+            "Video Files (*.mp4 *.mkv *.mov *.avi *.webm);;"
+            "Audio Files (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus)"
+        )
+        path, _ = QFileDialog.getOpenFileName(self, "Open Video or Audio", "", file_filter)
+        if path:
+            self._load_media_from_path(path)
+
+    def _load_media_from_path(self, path: str):
+        self.media_path = path
+        ext = os.path.splitext(path)[1].lower()
+        if ext in AUDIO_EXTENSIONS:
+            self.audio_placeholder.setText(f"Audio Track:\n{os.path.basename(path)}")
+            self.media_stack.setCurrentIndex(1)
+        else:
+            self.media_stack.setCurrentIndex(0)
+
+        self._last_pos_sec = 0.0
+        self._waveform_data = None
+        self._waveform_duration_sec = 0.0
+        self._waveform_slice_cache = None
+        self._reset_view_on_waveform = True
+        self.waveform_curve.setData([], [])
+        self.plot_widget.setXRange(0.0, 20.0, padding=0)
+
+        self.setWindowTitle(f"Subtitle Editor — {os.path.basename(path)}")
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self._extract_waveform_with_ffmpeg(path)
+
+    def _find_matching_media(self, srt_path: str) -> str | None:
+        folder = os.path.dirname(srt_path)
+        stem = os.path.splitext(os.path.basename(srt_path))[0]
+        if not folder or not os.path.isdir(folder):
+            return None
+
+        video_match = None
+        audio_match = None
+        for entry in os.listdir(folder):
+            entry_stem, entry_ext = os.path.splitext(entry)
+            if entry_stem == stem:
+                ext_lower = entry_ext.lower()
+                if ext_lower in VIDEO_EXTENSIONS and video_match is None:
+                    video_match = os.path.join(folder, entry)
+                elif ext_lower in AUDIO_EXTENSIONS and audio_match is None:
+                    audio_match = os.path.join(folder, entry)
+
+        return video_match or audio_match
+
+    def _cancel_waveform_worker(self):
+        worker = self._waveform_worker
+        if worker is None:
+            return
+        self._waveform_worker = None
+        worker.cancel()
+        if worker.isRunning():
+            self._retiring_waveform_workers.add(worker)
+            worker.finished.connect(
+                lambda w=worker: self._retiring_waveform_workers.discard(w)
+            )
+
+    def _extract_waveform_with_ffmpeg(self, filepath: str, sample_rate: int = 1000):
+        self._cancel_waveform_worker()
+        self._waveform_request_id += 1
+        req_id = self._waveform_request_id
+
+        self.plot_widget.setTitle("Audio Waveform — Extracting audio waveform...")
+        worker = WaveformWorker(req_id, filepath, sample_rate=sample_rate, parent=self)
+        worker.waveform_progress.connect(self._on_waveform_progress)
+        worker.waveform_ready.connect(self._on_waveform_ready)
+        worker.waveform_failed.connect(self._on_waveform_failed)
+        self._waveform_worker = worker
+        worker.start()
+
+    def _on_waveform_progress(self, request_id: int, data: WaveformData):
+        if request_id != self._waveform_request_id:
+            return
+        self._waveform_data = data
+        self._waveform_duration_sec = data.duration_sec
+        self._waveform_slice_cache = None
+
+        if self._duration_sec > 0:
+            pct = min(99, int(round(100.0 * data.duration_sec / self._duration_sec)))
+            self.plot_widget.setTitle(
+                f"Audio Waveform — Decoding {pct}% ({format_display_time(data.duration_sec)})..."
+            )
+        else:
+            self.plot_widget.setTitle(
+                f"Audio Waveform — Decoding ({format_display_time(data.duration_sec)})..."
+            )
+
+        if self._reset_view_on_waveform and data.duration_sec > 0:
+            if self._duration_sec <= 0:
+                self.plot_widget.setXRange(0, min(20.0, data.duration_sec), padding=0)
+            if data.duration_sec >= 20.0:
+                self._reset_view_on_waveform = False
+        self._update_waveform_slice(force=True)
+
+    def _on_waveform_ready(self, request_id: int, data: WaveformData):
+        if request_id != self._waveform_request_id:
+            return
+        self._waveform_worker = None
+        self._waveform_data = data
+        self._waveform_duration_sec = data.duration_sec
+        self._waveform_slice_cache = None
+        self.plot_widget.setTitle(self.DEFAULT_WAVEFORM_TITLE)
+
+        if data.samples.size == 0:
+            self.waveform_curve.setData([], [])
+            return
+
+        if self._reset_view_on_waveform and data.duration_sec > 0:
+            self._reset_view_on_waveform = False
+            self.plot_widget.setXRange(0, min(20.0, data.duration_sec), padding=0)
+        self._update_waveform_slice(force=True)
+
+    def _on_waveform_failed(self, request_id: int, title: str, message: str):
+        if request_id != self._waveform_request_id:
+            return
+        self._waveform_worker = None
+        self.plot_widget.setTitle(self.DEFAULT_WAVEFORM_TITLE)
+        if title == "FFmpeg Missing":
+            QMessageBox.critical(self, title, message)
+        else:
+            QMessageBox.warning(self, title, message)
+
+    def _on_waveform_range_changed(self, _vb, _range):
+        self._update_waveform_slice()
+        self._sync_visible_regions()
+
+    def _update_waveform_slice(self, force: bool = False):
+        if self._waveform_data is None or self._waveform_data.samples.size == 0:
+            return
+
+        vb = self.plot_widget.getViewBox()
+        x_min, x_max = vb.viewRange()[0]
+        span = max(1e-6, x_max - x_min)
+        width_px = max(200, int(self.plot_widget.viewport().width()))
+        dur = self._waveform_data.duration_sec
+
+        if not force and self._waveform_slice_cache is not None:
+            c_x0, c_x1, c_span, c_width = self._waveform_slice_cache
+            covers_left = (x_min >= c_x0) or (c_x0 <= 0.0)
+            covers_right = (x_max <= c_x1) or (c_x1 >= dur)
+            span_ratio = abs(span - c_span) / max(c_span, 1e-9)
+            width_ratio = abs(width_px - c_width) / max(c_width, 1)
+            if covers_left and covers_right and span_ratio < 0.15 and width_ratio < 0.25:
+                return
+
+        margin = span * 0.5
+        slice_x0 = max(0.0, x_min - margin)
+        slice_x1 = min(dur, x_max + margin)
+        if slice_x1 <= slice_x0:
+            self.waveform_curve.setData([], [])
+            self._waveform_slice_cache = (slice_x0, slice_x1, span, width_px)
+            return
+
+        sr = self._waveform_data.sample_rate
+        norm_scale = np.float32(1.0 / (self._waveform_data.peak_abs or 1.0))
+        visible_dur = max(1e-6, min(dur, x_max) - max(0.0, x_min))
+        visible_samples = visible_dur * sr
+        target_visible_buckets = width_px * 2
+
+        chosen_level = None
+        if visible_samples > target_visible_buckets and self._waveform_data.levels:
+            for bucket_size, mins, maxs in self._waveform_data.levels:
+                chosen_level = (bucket_size, mins, maxs)
+                if (visible_samples / bucket_size) <= target_visible_buckets:
+                    break
+
+        if chosen_level is None:
+            n = self._waveform_data.samples.size
+            i0 = max(0, int(np.floor(slice_x0 * sr)) - 1)
+            i1 = min(n, int(np.ceil(slice_x1 * sr)) + 2)
+            y = self._waveform_data.samples[i0:i1].astype(np.float32) * norm_scale
+            x = np.arange(i0, i1, dtype=np.float64) / float(sr)
+            self.waveform_curve.setData(x, y)
+        else:
+            bucket_size, mins, maxs = chosen_level
+            dt = bucket_size / float(sr)
+            m = mins.size
+            b0 = max(0, int(np.floor(slice_x0 / dt)) - 1)
+            b1 = min(m, int(np.ceil(slice_x1 / dt)) + 2)
+            k_len = b1 - b0
+            if k_len <= 0:
+                self.waveform_curve.setData([], [])
+            else:
+                x_centers = np.minimum(
+                    (np.arange(b0, b1, dtype=np.float64) + 0.5) * dt,
+                    dur
+                )
+                x = np.repeat(x_centers, 2)
+                y = np.empty(k_len * 2, dtype=np.float32)
+                y[0::2] = mins[b0:b1].astype(np.float32) * norm_scale
+                y[1::2] = maxs[b0:b1].astype(np.float32) * norm_scale
+                self.waveform_curve.setData(x, y)
+
+        self._waveform_slice_cache = (slice_x0, slice_x1, span, width_px)
+
+    # --- Playback, Line Navigation, Auto-Scroll & Auto-Pause ---
+
+    def _clamp_media_sec(self, seconds: float) -> float:
+        seconds = max(0.0, float(seconds))
+        total_dur = max(self._duration_sec, self._waveform_duration_sec)
+        if total_dur > 0:
+            seconds = min(seconds, total_dur)
+        return seconds
+
+    def _set_player_position(self, ms: int, exact: bool = True):
+        if isinstance(self.player, MpvPlayerAdapter):
+            self.player.setPosition(ms, exact=exact)
+        else:
+            self.player.setPosition(ms)
+
+    def _seek_to(self, seconds: float, center_waveform: bool = False, exact: bool = True):
+        seconds = self._clamp_media_sec(seconds)
+        self._last_pos_sec = seconds
+        self._anchor_pos_sec = seconds
+        self._anchor_time = time.monotonic()
+        self._reset_view_on_waveform = False
+        self.playhead.setPos(seconds)
+        self._update_time_label(seconds)
+        self._update_subtitle_preview_at(seconds)
+        self._set_player_position(int(round(seconds * 1000)), exact=exact)
+        if center_waveform:
+            self._auto_scroll_waveform(seconds, force=True)
+
+    def _on_playhead_dragged(self, _line):
+        self._dragging_playhead = True
+        self._reset_view_on_waveform = False
+        sec = self._clamp_media_sec(float(self.playhead.value()))
+        if sec != float(self.playhead.value()):
+            self.playhead.setPos(sec)
+        self._last_pos_sec = sec
+        self._anchor_pos_sec = sec
+        self._anchor_time = time.monotonic()
+        self._update_time_label(sec)
+        self._update_subtitle_preview_at(sec)
+
+        now = time.monotonic()
+        if (now - self._last_scrub_seek_at) >= 0.05:
+            self._last_scrub_seek_at = now
+            self._set_player_position(int(round(sec * 1000)), exact=False)
+
+    def _on_playhead_drag_finished(self, _line):
+        was_dragging = self._dragging_playhead
+        self._dragging_playhead = False
+        sec = self._clamp_media_sec(float(self.playhead.value()))
+        self._seek_to(sec, exact=True)
+        if was_dragging and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._playhead_timer.start()
+
+    def _on_playhead_timer_tick(self):
+        if (
+            self._dragging_playhead
+            or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+        ):
+            self._playhead_timer.stop()
+            return
+
+        speed = float(self.combo_speed.currentData() or 1.0)
+        elapsed = max(0.0, time.monotonic() - self._anchor_time)
+        est_sec = self._clamp_media_sec(self._anchor_pos_sec + min(elapsed, 0.06) * speed)
+        self.playhead.setPos(est_sec)
+        if self.chk_auto_scroll.isChecked():
+            self._auto_scroll_waveform(est_sec)
+
+    def prev_subtitle(self):
+        if not self.subtitles:
+            self._seek_to(0.0, center_waveform=True)
+            return
+
+        now = self.player.position() / 1000.0
+        ordered = sorted(enumerate(self.subtitles), key=lambda item: item[1]["start"])
+
+        for idx, sub in ordered:
+            if sub["start"] + 0.6 < now <= sub["end"] + 0.15:
+                self.table.selectRow(idx)
+                self._seek_to(sub["start"], center_waveform=True)
+                return
+
+        prev_candidates = [(idx, sub) for idx, sub in ordered if sub["start"] < now - 0.15]
+        if prev_candidates:
+            idx, sub = prev_candidates[-1]
+            self.table.selectRow(idx)
+            self._seek_to(sub["start"], center_waveform=True)
+        else:
+            idx, sub = ordered[0]
+            self.table.selectRow(idx)
+            self._seek_to(sub["start"], center_waveform=True)
+
+    def next_subtitle(self):
+        if not self.subtitles:
+            return
+
+        now = self.player.position() / 1000.0
+        ordered = sorted(enumerate(self.subtitles), key=lambda item: item[1]["start"])
+
+        next_candidates = [(idx, sub) for idx, sub in ordered if sub["start"] > now + 0.05]
+        if next_candidates:
+            idx, sub = next_candidates[0]
+            self.table.selectRow(idx)
+            self._seek_to(sub["start"], center_waveform=True)
+
+    def _on_user_panned(self):
+        self._reset_view_on_waveform = False
+        if (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            and self.chk_auto_scroll.isChecked()
+        ):
+            self.chk_auto_scroll.setChecked(False)
+
+    def toggle_play(self):
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _on_playback_state_changed(self, state):
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.btn_play.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause))
+            self._anchor_pos_sec = self._last_pos_sec
+            self._anchor_time = time.monotonic()
+            if not self._dragging_playhead:
+                self._playhead_timer.start()
+        else:
+            self._playhead_timer.stop()
+            self.btn_play.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+
+    def _on_duration_changed(self, duration_ms: int):
+        self._duration_sec = duration_ms / 1000.0
+        self._update_time_label(self.player.position() / 1000.0)
+        if self._reset_view_on_waveform and self._duration_sec > 0:
+            self.plot_widget.setXRange(0, min(20.0, self._duration_sec), padding=0)
+
+    def _update_subtitle_preview_at(self, current_sec: float):
+        active_lines = []
+        new_active_row = -1
+        include_translation = self.act_preview_translation.isChecked()
+        for idx in sorted(self._query_overlapping_indices(current_sec, current_sec)):
+            sub = self.subtitles[idx]
+            if sub["start"] <= current_sec <= sub["end"]:
+                line = sub["text"]
+                tr = sub.get("translation", "").strip()
+                if include_translation and tr:
+                    line = f"{line}\n{tr}" if line else tr
+                active_lines.append(line)
+                if new_active_row == -1:
+                    new_active_row = idx
+
+        self.sub_preview.setText(" | ".join(active_lines))
+
+        if new_active_row != self._active_row:
+            self._highlight_active_row(new_active_row)
+
+    def _on_position_changed(self, position_ms: int):
+        if self._dragging_playhead:
+            return
+
+        current_sec = position_ms / 1000.0
+        is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
+        if (
+            is_playing
+            and self.chk_auto_pause.isChecked()
+            and current_sec > self._last_pos_sec
+        ):
+            crossed_ends = [
+                self.subtitles[idx]["end"]
+                for idx in self._query_overlapping_indices(self._last_pos_sec, current_sec)
+                if self.subtitles[idx]["start"] <= self._last_pos_sec < self.subtitles[idx]["end"] <= current_sec
+            ]
+            if crossed_ends:
+                stop_at = min(crossed_ends)
+                self._last_pos_sec = stop_at
+                self._anchor_pos_sec = stop_at
+                self._anchor_time = time.monotonic()
+                self.player.pause()
+                self._set_player_position(int(round(stop_at * 1000)), exact=True)
+                current_sec = stop_at
+
+        self._last_pos_sec = current_sec
+        self._anchor_pos_sec = current_sec
+        self._anchor_time = time.monotonic()
+        self.playhead.setPos(current_sec)
+        self._update_time_label(current_sec)
+
+        if self.chk_auto_scroll.isChecked() and is_playing:
+            self._auto_scroll_waveform(current_sec)
+
+        self._update_subtitle_preview_at(current_sec)
+
+    def _auto_scroll_waveform(self, current_sec: float, force: bool = False):
+        x_min, x_max = self.plot_widget.viewRange()[0]
+        span = x_max - x_min
+        if span <= 0:
+            return
+
+        total_dur = max(self._duration_sec, self._waveform_duration_sec)
+        target_start = current_sec - (span * 0.5)
+        max_start = max(0.0, total_dur - span)
+        new_start = max(0.0, min(target_start, max_start))
+
+        min_shift = 0.005 if force else max(
+            0.005,
+            (span / max(1.0, float(self.plot_widget.viewport().width()))) * 1.5
+        )
+        if abs(new_start - x_min) > min_shift:
+            self.plot_widget.setXRange(new_start, new_start + span, padding=0)
+
+    def _highlight_active_row(self, new_row: int):
+        colors = get_theme_colors()
+        self._updating_ui = True
+        try:
+            num_cols = len(self.TABLE_COLUMNS)
+            if 0 <= self._active_row < self.table.rowCount():
+                for col in range(num_cols):
+                    item = self.table.item(self._active_row, col)
+                    if item:
+                        item.setBackground(DEFAULT_ROW_BG)
+                        item.setForeground(DEFAULT_ROW_FG)
+
+            if 0 <= new_row < self.table.rowCount():
+                for col in range(num_cols):
+                    item = self.table.item(new_row, col)
+                    if item:
+                        item.setBackground(colors["active_bg"])
+                        item.setForeground(colors["active_fg"])
+
+                if (
+                    self.chk_auto_scroll.isChecked()
+                    and self.table.state() != QAbstractItemView.State.EditingState
+                ):
+                    first_visible_col = next(
+                        (c for c in range(num_cols) if not self.table.isColumnHidden(c)),
+                        0
+                    )
+                    self.table.scrollToItem(
+                        self.table.item(new_row, first_visible_col),
+                        QAbstractItemView.ScrollHint.EnsureVisible
+                    )
+
+            self._active_row = new_row
+        finally:
+            self._updating_ui = False
+
+    def _update_time_label(self, current_sec: float):
+        self.time_label.setText(
+            f"{format_display_time(current_sec)} / {format_display_time(self._duration_sec)}"
+        )
+
+    def _on_waveform_clicked(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+
+        vb = self.plot_widget.plotItem.vb
+        click_scene_pos = event.scenePos()
+        if not vb.sceneBoundingRect().contains(click_scene_pos):
+            return
+
+        mouse_point = vb.mapSceneToView(click_scene_pos)
+        click_sec = mouse_point.x()
+
+        if self.act_snap.isChecked() and self.subtitles:
+            x_min, x_max = vb.viewRange()[0]
+            span = max(1e-6, x_max - x_min)
+            vb_width = max(1.0, float(vb.width()))
+            tol_sec = self._snap_radius_px * (span / vb_width) + 0.05
+
+            click_x_px = click_scene_pos.x()
+            best_dist_px = self._snap_radius_px
+            snap_sec: float | None = None
+            snap_row: int = -1
+
+            for idx in self._query_overlapping_indices(click_sec - tol_sec, click_sec + tol_sec):
+                sub = self.subtitles[idx]
+                for boundary_sec in (sub["start"], sub["end"]):
+                    line_x_px = vb.mapViewToScene(QPointF(boundary_sec, 0.0)).x()
+                    dist_px = abs(click_x_px - line_x_px)
+                    if dist_px <= best_dist_px:
+                        best_dist_px = dist_px
+                        snap_sec = boundary_sec
+                        snap_row = idx
+
+            if snap_sec is not None:
+                self._seek_to(snap_sec)
+                if 0 <= snap_row < self.table.rowCount():
+                    self.table.selectRow(snap_row)
+                return
+
+        self._seek_to(click_sec)
+
+    def _on_boundary_line_clicked(self, idx: int, region: pg.LinearRegionItem, is_end: bool):
+        if not self.act_snap.isChecked():
+            return
+        start, end = region.getRegion()
+        target_sec = end if is_end else start
+        self._seek_to(target_sec)
+        if 0 <= idx < self.table.rowCount():
+            self.table.selectRow(idx)
+
+    # --- Subtitle Management & Export ---
+
+    def load_srt(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import SRT or JSON", "", "Subtitle Files (*.srt *.json);;SRT Files (*.srt);;JSON Files (*.json)"
+        )
+        if not path:
+            return
+
+        matching_media = self._find_matching_media(path)
+        if matching_media:
+            self._load_media_from_path(matching_media)
+
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = f.read()
+
+        if path.lower().endswith(".json"):
+            loaded, meta = parse_json_subtitles(raw)
+            self.source_lang = meta.get("source_language", "") or detect_language_from_filename(path)
+            self.translation_lang = meta.get("translation_language", "")
+            if any(s.get("translation", "").strip() for s in loaded):
+                self._column_actions[3].setChecked(True)
+        else:
+            loaded = parse_srt(raw)
+            self.source_lang = detect_language_from_filename(path)
+            self.translation_lang = ""
+
+        self._update_language_menu_label()
+        self._push_undo_snapshot()
+        self.subtitles = loaded
+        self._rebuild_table_and_regions()
+        self._update_find_counter()
+
+    def load_translation_srt(self):
+        if not self.subtitles:
+            QMessageBox.critical(
+                self,
+                "Import Translation Error",
+                "Import or create the original subtitles before importing a translation SRT."
+            )
+            return
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Translation SRT", "", "SRT Files (*.srt)"
+        )
+        if not path:
+            return
+
+        with open(path, "r", encoding="utf-8-sig") as f:
+            translated_subs, last_index = parse_srt_with_indices(f.read())
+
+        expected_len = len(self.subtitles)
+        actual_len = len(translated_subs)
+
+        if actual_len != expected_len or (last_index is not None and last_index != expected_len):
+            QMessageBox.critical(
+                self,
+                "Index Length Mismatch",
+                f"Translation SRT length/index does not match the current subtitles.\n\n"
+                f"Expected count: {expected_len}\n"
+                f"Imported count: {actual_len}"
+                + (f" (last index: {last_index})" if last_index is not None else "")
+            )
+            return
+
+        detected_lang = detect_language_from_filename(path)
+        if detected_lang:
+            self.translation_lang = detected_lang
+            self._update_language_menu_label()
+
+        self._push_undo_snapshot()
+        self._updating_ui = True
+        for row, tr_sub in enumerate(translated_subs):
+            tr_text = tr_sub["text"]
+            self.subtitles[row]["translation"] = tr_text
+            self.table.item(row, 3).setText(tr_text)
+        self._updating_ui = False
+
+        if not self._column_actions[3].isChecked():
+            self._column_actions[3].setChecked(True)
+        elif self.act_word_wrap.isChecked():
+            self.table.resizeRowsToContents()
+
+        self._update_find_counter()
+        self._on_position_changed(self.player.position())
+
+    def save_srt(self):
+        has_translation = any(s.get("translation", "").strip() for s in self.subtitles)
+        field = "text"
+
+        if has_translation or not self.table.isColumnHidden(3):
+            orig_label = f"Original ({self.source_lang})" if self.source_lang else "Original (Subtitle Text)"
+            tr_label = f"Translation ({self.translation_lang})" if self.translation_lang else "Translation"
+            choices = [orig_label, tr_label]
+            default_idx = 1 if (has_translation and not self.table.isColumnHidden(3)) else 0
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Export SRT",
+                "Select column to export:",
+                choices,
+                default_idx,
+                False
+            )
+            if not ok:
+                return
+            field = "translation" if choice == tr_label else "text"
+
+        lang_suffix = (
+            f".{self.translation_lang}" if (field == "translation" and self.translation_lang)
+            else f".{self.source_lang}" if (field == "text" and self.source_lang)
+            else ""
+        )
+        base_stem = "translation" if field == "translation" else "subtitles"
+        default_name = f"{base_stem}{lang_suffix}.srt"
+
+        path, _ = QFileDialog.getSaveFileName(self, "Export SRT", default_name, "SRT Files (*.srt)")
+        if not path:
+            return
+
+        sorted_subs = sorted(self.subtitles, key=lambda s: s["start"])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(dump_srt(sorted_subs, field=field))
+
+    def save_json(self):
+        has_translation = any(s.get("translation", "").strip() for s in self.subtitles)
+        needs_source = not self.source_lang.strip()
+        needs_translation = has_translation and not self.translation_lang.strip()
+
+        if needs_source or needs_translation:
+            if not self.configure_languages():
+                return
+
+        path, _ = QFileDialog.getSaveFileName(self, "Export JSON", "subtitles.json", "JSON Files (*.json)")
+        if not path:
+            return
+
+        sorted_subs = sorted(self.subtitles, key=lambda s: s["start"])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(
+                dump_json(
+                    sorted_subs,
+                    source_language=self.source_lang,
+                    translation_language=self.translation_lang
+                )
+            )
+
+    def export_audio_clips(self):
+        if not self.subtitles:
+            QMessageBox.information(
+                self,
+                "No Subtitles",
+                "Import or create at least one subtitle line before exporting audio clips."
+            )
+            return
+
+        has_translations = any(s.get("translation", "").strip() for s in self.subtitles)
+        dlg = ExportAudioClipsDialog(
+            line_count=len(self.subtitles),
+            has_translations=has_translations,
+            translation_lang=self.translation_lang,
+            parent=self
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        options = dlg.get_options()
+        needs_orig = "orig" in options["sequence"]
+        needs_trans = "trans" in options["sequence"]
+
+        if needs_orig and (not self.media_path or not os.path.isfile(self.media_path)):
+            QMessageBox.warning(
+                self,
+                "No Media Loaded",
+                "Open a video or audio file first before exporting sequences containing original audio."
+            )
+            return
+
+        if needs_trans and not has_translations:
+            QMessageBox.warning(
+                self,
+                "No Translations Found",
+                "The selected sequence includes Translation TTS, but all Translation cells are empty."
+            )
+            return
+
+        ext = options["ext"]
+        if options["mode"] == "concat":
+            base_stem = (
+                os.path.splitext(os.path.basename(self.media_path))[0]
+                if self.media_path else "subtitles"
+            )
+            default_name = f"{base_stem}_audio.{ext}"
+            target_path, _ = QFileDialog.getSaveFileName(
+                self, "Save Concatenated Audio", default_name, f"Audio File (*.{ext})"
+            )
+        else:
+            target_path = QFileDialog.getExistingDirectory(
+                self, "Select Output Folder for Audio Clips"
+            )
+
+        if not target_path:
+            return
+
+        sorted_subs = sorted(copy.deepcopy(self.subtitles), key=lambda s: s["start"])
+
+        progress = QProgressDialog("Preparing audio export...", "Cancel", 0, len(sorted_subs), self)
+        progress.setWindowTitle("Export Audio Clips")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+
+        self._export_worker = AudioExportWorker(
+            media_path=self.media_path,
+            subtitles=sorted_subs,
+            duration_sec=self._duration_sec,
+            options=options,
+            target_path=target_path,
+            parent=self
+        )
+
+        def on_progress(cur: int, total: int, msg: str):
+            progress.setMaximum(total)
+            progress.setValue(cur)
+            progress.setLabelText(msg)
+
+        def on_finished(summary: str):
+            progress.close()
+            self._export_worker = None
+            QMessageBox.information(self, "Export Complete", summary)
+
+        def on_failed(err: str):
+            progress.close()
+            self._export_worker = None
+            QMessageBox.warning(self, "Export Failed", err)
+
+        def on_cancelled():
+            progress.close()
+            self._export_worker = None
+
+        progress.canceled.connect(self._export_worker.cancel)
+        self._export_worker.progress_updated.connect(on_progress)
+        self._export_worker.export_finished.connect(on_finished)
+        self._export_worker.export_failed.connect(on_failed)
+        self._export_worker.export_cancelled.connect(on_cancelled)
+
+        self._export_worker.start()
+
+    def add_subtitle(self):
+        self._push_undo_snapshot()
+        now = round(self.player.position() / 1000.0, 2)
+        new_sub = {
+            "start": now,
+            "end": round(now + 2.5, 2),
+            "text": "New subtitle",
+            "translation": ""
+        }
+
+        insert_idx = next(
+            (i for i, s in enumerate(self.subtitles) if s["start"] > now),
+            len(self.subtitles)
+        )
+        self.subtitles.insert(insert_idx, new_sub)
+
+        self._rebuild_table_and_regions()
+        self.table.selectRow(insert_idx)
+        first_visible_col = next(
+            (c for c in range(len(self.TABLE_COLUMNS)) if not self.table.isColumnHidden(c)),
+            0
+        )
+        self.table.scrollToItem(
+            self.table.item(insert_idx, first_visible_col),
+            QAbstractItemView.ScrollHint.EnsureVisible
+        )
+        self._update_find_counter()
+
+    def delete_subtitle(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.subtitles):
+            self._push_undo_snapshot()
+            self.subtitles.pop(row)
+            self._rebuild_table_and_regions()
+            self._update_find_counter()
+
+    def _rebuild_subtitle_index(self):
+        intervals = [
+            (float(sub["start"]), float(sub["end"]), idx)
+            for idx, sub in enumerate(self.subtitles)
+        ]
+        intervals.sort(key=lambda item: item[0])
+        self._sorted_intervals = intervals
+        self._sorted_starts = [item[0] for item in intervals]
+        self._max_sub_duration = max(
+            (max(0.0, item[1] - item[0]) for item in intervals),
+            default=0.0
+        )
+
+    def _query_overlapping_indices(self, a: float, b: float) -> list[int]:
+        if not self._sorted_intervals:
+            return []
+        lo = bisect.bisect_left(self._sorted_starts, a - self._max_sub_duration)
+        hi = bisect.bisect_right(self._sorted_starts, b)
+        result = [
+            idx
+            for s, e, idx in self._sorted_intervals[lo:hi]
+            if e >= a and s <= b
+        ]
+        if self._dragging_region_idx is not None and 0 <= self._dragging_region_idx < len(self.subtitles):
+            d_idx = self._dragging_region_idx
+            sub = self.subtitles[d_idx]
+            if sub["end"] >= a and sub["start"] <= b and d_idx not in result:
+                result.append(d_idx)
+        return result
+
+    def _create_region_item(self, idx: int) -> pg.LinearRegionItem:
+        sub = self.subtitles[idx]
+        line_pen = pg.mkPen("#2196f3", width=2)
+        hover_pen = pg.mkPen("#82b1ff", width=4)
+        region = pg.LinearRegionItem(
+            values=(sub["start"], sub["end"]),
+            brush=pg.mkBrush(33, 150, 243, 55),
+            pen=line_pen,
+            hoverPen=hover_pen,
+            movable=False
+        )
+        region.setZValue(1)
+
+        for i, line in enumerate(region.lines):
+            line.setMovable(True)
+            line.setHoverPen(hover_pen)
+            line.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+            line.sigClicked.connect(
+                lambda _line, _ev, r=region, row_idx=idx, end_flag=(i == 1):
+                    self._on_boundary_line_clicked(row_idx, r, is_end=end_flag)
+            )
+
+        region.sigRegionChanged.connect(lambda r=region, row_idx=idx: self._on_region_dragged(row_idx, r))
+        region.sigRegionChangeFinished.connect(
+            lambda r=region, row_idx=idx: self._on_region_drag_finished(row_idx, r)
+        )
+        return region
+
+    def _sync_visible_regions(self):
+        if not self.subtitles:
+            for region in self._active_regions.values():
+                self.plot_widget.removeItem(region)
+            self._active_regions.clear()
+            self.subtitle_overview.setVisible(False)
+            return
+
+        x_min, x_max = self.plot_widget.viewRange()[0]
+        span = max(1e-6, x_max - x_min)
+        visible_indices = self._query_overlapping_indices(x_min, x_max)
+
+        if len(visible_indices) > self.MAX_INTERACTIVE_REGIONS:
+            keep = {self._dragging_region_idx} if self._dragging_region_idx is not None else set()
+            for idx in list(self._active_regions.keys()):
+                if idx not in keep:
+                    reg = self._active_regions.pop(idx)
+                    self.plot_widget.removeItem(reg)
+            self.subtitle_overview.setVisible(True)
+            return
+
+        self.subtitle_overview.setVisible(False)
+        margin = span * 0.5
+        buffered = self._query_overlapping_indices(x_min - margin, x_max + margin)
+        if len(buffered) > self.MAX_INTERACTIVE_REGIONS * 2:
+            target_set = set(visible_indices)
+        else:
+            target_set = set(buffered)
+
+        if self._dragging_region_idx is not None and 0 <= self._dragging_region_idx < len(self.subtitles):
+            target_set.add(self._dragging_region_idx)
+
+        for idx in list(self._active_regions.keys()):
+            if idx not in target_set:
+                reg = self._active_regions.pop(idx)
+                self.plot_widget.removeItem(reg)
+
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            for idx in target_set:
+                if idx not in self._active_regions:
+                    reg = self._create_region_item(idx)
+                    self.plot_widget.addItem(reg)
+                    self._active_regions[idx] = reg
+        finally:
+            self._updating_ui = prev_updating
+
+    def _rebuild_table_and_regions(self):
+        self._updating_ui = True
+        self._active_row = -1
+        self._dragging_region_idx = None
+
+        for region in self._active_regions.values():
+            self.plot_widget.removeItem(region)
+        self._active_regions.clear()
+
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self.subtitles))
+            for row, sub in enumerate(self.subtitles):
+                self.table.setItem(row, 0, QTableWidgetItem(f"{sub['start']:.2f}"))
+                self.table.setItem(row, 1, QTableWidgetItem(f"{sub['end']:.2f}"))
+                self.table.setItem(row, 2, QTableWidgetItem(sub["text"]))
+                self.table.setItem(row, 3, QTableWidgetItem(sub.get("translation", "")))
+        finally:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            if self.act_word_wrap.isChecked():
+                self.table.resizeRowsToContents()
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+
+        self._rebuild_subtitle_index()
+        self.subtitle_overview.set_subtitles(self.subtitles)
+        self._sync_visible_regions()
+
+        self._updating_ui = False
+        self._on_position_changed(self.player.position())
+
+    def _on_region_dragged(self, idx: int, region: pg.LinearRegionItem):
+        if self._updating_ui or idx >= len(self.subtitles):
+            return
+        if self._drag_start_snapshot is None:
+            self._drag_start_snapshot = copy.deepcopy(self.subtitles)
+        self._dragging_region_idx = idx
+
+        self._updating_ui = True
+        start, end = region.getRegion()
+        start, end = max(0.0, start), max(0.0, end)
+        self.subtitles[idx]["start"] = start
+        self.subtitles[idx]["end"] = end
+        self._max_sub_duration = max(self._max_sub_duration, max(0.0, end - start))
+
+        self.table.item(idx, 0).setText(f"{start:.2f}")
+        self.table.item(idx, 1).setText(f"{end:.2f}")
+        self._updating_ui = False
+
+    def _on_region_drag_finished(self, idx: int, region: pg.LinearRegionItem):
+        self._dragging_region_idx = None
+        if self._drag_start_snapshot is not None:
+            self._push_undo_snapshot(self._drag_start_snapshot)
+            self._drag_start_snapshot = None
+        self._rebuild_subtitle_index()
+        self.subtitle_overview.set_subtitles(self.subtitles)
+        self._sync_visible_regions()
+
+    def _on_table_cell_changed(self, row: int, col: int):
+        if self._updating_ui or row >= len(self.subtitles):
+            return
+        self._updating_ui = True
+        prev_snapshot = copy.deepcopy(self.subtitles)
+        changed = False
+        timing_changed = False
+        try:
+            if col == 0:
+                val = max(0.0, float(self.table.item(row, 0).text()))
+                if val != self.subtitles[row]["start"]:
+                    self.subtitles[row]["start"] = val
+                    changed = True
+                    timing_changed = True
+            elif col == 1:
+                val = max(0.0, float(self.table.item(row, 1).text()))
+                if val != self.subtitles[row]["end"]:
+                    self.subtitles[row]["end"] = val
+                    changed = True
+                    timing_changed = True
+            elif col == 2:
+                val = self.table.item(row, 2).text()
+                if val != self.subtitles[row]["text"]:
+                    self.subtitles[row]["text"] = val
+                    changed = True
+            elif col == 3:
+                val = self.table.item(row, 3).text()
+                if val != self.subtitles[row].get("translation", ""):
+                    self.subtitles[row]["translation"] = val
+                    changed = True
+
+            if changed:
+                self._push_undo_snapshot(prev_snapshot)
+                if timing_changed:
+                    self._rebuild_subtitle_index()
+                    self.subtitle_overview.set_subtitles(self.subtitles)
+                    if row in self._active_regions:
+                        self._active_regions[row].setRegion(
+                            (self.subtitles[row]["start"], self.subtitles[row]["end"])
+                        )
+                    self._sync_visible_regions()
+                if self.act_word_wrap.isChecked():
+                    self.table.resizeRowToContents(row)
+                self._update_find_counter()
+                self._on_position_changed(self.player.position())
+        except ValueError:
+            self.table.item(row, 0).setText(f"{self.subtitles[row]['start']:.2f}")
+            self.table.item(row, 1).setText(f"{self.subtitles[row]['end']:.2f}")
+        finally:
+            self._updating_ui = False
+
+    def _on_table_row_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self.subtitles):
+            self._seek_to(self.subtitles[row]["start"])
+            self._update_find_counter()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    try:
+        locale.setlocale(locale.LC_NUMERIC, "C")
+    except Exception:
+        pass
+    window = SubtitleEditor()
+    window.show()
+    sys.exit(app.exec())

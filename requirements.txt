@@ -1,0 +1,4 @@
+pyqtgraph
+pyqt6
+numpy
+python-mpv
