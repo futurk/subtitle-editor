@@ -1224,12 +1224,25 @@ class AudioExportWorker(QThread):
             return
 
         total_steps = len(items) * (2 if needs_trans else 1)
+        if needs_orig:
+            total_steps += 1
         if mode == "concat":
             total_steps += 1
         step = 0
         tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
 
         try:
+            source_audio_path = ""
+            if needs_orig:
+                step += 1
+                self.progress_updated.emit(
+                    step, total_steps, "Extracting source audio..."
+                )
+                source_audio_path = self._extract_source_audio(tmp_dir)
+                if self._cancelled:
+                    self.export_cancelled.emit()
+                    return
+
             # Stage 1: Synthesize offline TTS WAV files if sequence uses "trans"
             if needs_trans:
                 stage_start = step
@@ -1314,7 +1327,8 @@ class AudioExportWorker(QThread):
                     out_file = os.path.join(self.target_path, filename)
                     self._render_single_line_file(
                         item, sequence, leading_silence_sec, seg_pause_sec,
-                        codec_args, out_file
+                        codec_args, out_file,
+                        source_audio_path or self.media_path
                     )
                     exported_count += 1
 
@@ -1347,7 +1361,8 @@ class AudioExportWorker(QThread):
                         0.0,
                         seg_pause_sec,
                         ["-c:a", "pcm_s16le"],
-                        segment_path
+                        segment_path,
+                        source_audio_path or self.media_path
                     )
                     if not os.path.isfile(segment_path):
                         continue
@@ -1392,6 +1407,66 @@ class AudioExportWorker(QThread):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def _extract_source_audio(self, tmp_dir: str) -> str:
+        out_path = os.path.join(tmp_dir, "source_audio.wav")
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", self.media_path,
+            "-vn",
+            "-map", "0:a:0",
+            "-ac", "2",
+            "-ar", "44100",
+            "-c:a", "pcm_s16le",
+            out_path,
+        ]
+
+        stderr_file = tempfile.TemporaryFile()
+        try:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "Could not find 'ffmpeg' in system PATH."
+                ) from exc
+
+            while proc.poll() is None:
+                if self._cancelled:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    return ""
+                time.sleep(0.1)
+
+            if proc.returncode != 0:
+                stderr_file.seek(0)
+                detail = stderr_file.read().decode(
+                    "utf-8", errors="ignore"
+                ).strip()
+                if "matches no streams" in detail or "does not contain any stream" in detail:
+                    raise RuntimeError(
+                        "This media file does not contain an audio track."
+                    )
+                raise RuntimeError(
+                    "Could not extract source audio:\n\n"
+                    + (detail[-2000:] or f"FFmpeg exit code {proc.returncode}")
+                )
+        finally:
+            stderr_file.close()
+
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError(
+                "The extracted source audio is empty. "
+                "Does this media file contain an audio track?"
+            )
+        return out_path
+
     def _render_single_line_file(
         self,
         item: dict,
@@ -1399,7 +1474,8 @@ class AudioExportWorker(QThread):
         leading_silence_sec: float,
         seg_pause_sec: float,
         codec_args: list[str],
-        out_file: str
+        out_file: str,
+        media_path: str
     ):
         inputs: list[str] = []
         media_idx = -1
@@ -1407,7 +1483,7 @@ class AudioExportWorker(QThread):
 
         if "orig" in sequence and item["has_orig"]:
             media_idx = len(inputs) // 2
-            inputs.extend(["-i", self.media_path])
+            inputs.extend(["-i", media_path])
         if "trans" in sequence and item["tts_wav"]:
             tts_idx = len(inputs) // 2
             inputs.extend(["-i", item["tts_wav"]])
