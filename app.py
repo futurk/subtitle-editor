@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
     QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
     QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
-    QProgressDialog, QDoubleSpinBox
+    QProgressDialog, QDoubleSpinBox, QGroupBox
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -103,14 +103,254 @@ def get_theme_colors() -> dict:
     }
 
 
+# --- TTS Backend Configuration ---
+
+TTS_BACKEND_AUTO = "auto"
+TTS_BACKEND_PIPER = "piper"
+PIPER_SPEED_DEFAULT = 1.0
+PIPER_NOISE_SCALE_DEFAULT = 0.667
+PIPER_NOISE_W_DEFAULT = 0.333
+PIPER_SENTENCE_SILENCE_DEFAULT = 0.0
+
+
+def default_piper_voices_dir() -> str:
+    data_dir = os.environ.get("PIPER_DATA_DIR", "").strip()
+    if data_dir:
+        return os.path.join(os.path.abspath(os.path.expanduser(data_dir)), "voices")
+    data_home = os.environ.get("XDG_DATA_HOME", "").strip() or os.path.expanduser("~/.local/share")
+    return os.path.join(data_home, "piper-tts", "voices")
+
+
+def find_piper_binary() -> str:
+    try:
+        saved = str(_app_settings().value("tts/piper_binary", "") or "").strip()
+    except Exception:
+        saved = ""
+    candidates = [saved, os.environ.get("PIPER_BIN", "").strip()]
+    candidates.extend([shutil.which("piper-tts"), shutil.which("piper")])
+    candidates.extend(["/usr/bin/piper-tts", "/usr/local/bin/piper-tts", "/opt/homebrew/bin/piper"])
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return ""
+
+
+def system_tts_available() -> bool:
+    system = platform.system()
+    if system == "Darwin":
+        return bool(shutil.which("say"))
+    if system == "Windows":
+        return True
+    return bool(shutil.which("espeak-ng") or shutil.which("espeak"))
+
+
+def piper_model_info(model_path: str) -> dict:
+    """Reads speaker/sample-rate metadata from a Piper .onnx.json file."""
+    info = {
+        "num_speakers": 1,
+        "sample_rate": 0,
+        "speaker_names": {},
+    }
+    json_path = model_path + ".json"
+    try:
+        with open(json_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return info
+    if not isinstance(data, dict):
+        return info
+
+    try:
+        info["num_speakers"] = max(1, int(data.get("num_speakers") or 1))
+    except (TypeError, ValueError):
+        pass
+    audio = data.get("audio")
+    if isinstance(audio, dict):
+        try:
+            info["sample_rate"] = int(audio.get("sample_rate") or 0)
+        except (TypeError, ValueError):
+            pass
+
+    speaker_map = data.get("speaker_id_map")
+    if isinstance(speaker_map, dict):
+        for name, speaker_id in speaker_map.items():
+            try:
+                info["speaker_names"][int(speaker_id)] = str(name)
+            except (TypeError, ValueError):
+                continue
+    return info
+
+
+def find_piper_voices(voices_dir: str) -> list[dict]:
+    """Scans a directory for Piper .onnx models and returns display metadata."""
+    directory = os.path.abspath(
+        os.path.expanduser((voices_dir or "").strip() or default_piper_voices_dir())
+    )
+    if not os.path.isdir(directory):
+        return []
+
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError:
+        return []
+
+    voices: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not entry.lower().endswith(".onnx"):
+            continue
+        path = os.path.join(directory, entry)
+        if not os.path.isfile(path):
+            continue
+        name = entry[:-5]
+        if name in seen:
+            continue
+        seen.add(name)
+
+        json_path = path + ".json"
+        if not os.path.isfile(json_path):
+            json_path = ""
+
+        gender = ""
+        try:
+            with open(os.path.join(directory, name + ".gender"), "r", encoding="utf-8") as handle:
+                candidate = handle.read().strip().lower()
+            if candidate in ("male", "female", "neutral"):
+                gender = candidate
+        except OSError:
+            pass
+
+        parts = name.split("-")
+        if len(parts) >= 3:
+            locale = parts[0]
+            quality = parts[-1]
+            person = "-".join(parts[1:-1])
+        else:
+            locale = ""
+            quality = ""
+            person = name
+
+        person_label = person.replace("_", " ").replace("-", " ").title()
+        tags = [locale, quality, gender]
+        label = person_label
+        if any(tags):
+            label = f"{person_label} ({', '.join(tag for tag in tags if tag)})"
+
+        model_info = piper_model_info(path)
+        voices.append({
+            "name": name,
+            "path": path,
+            "json_path": json_path,
+            "label": label,
+            "locale": locale,
+            "quality": quality,
+            "gender": gender,
+            "num_speakers": model_info["num_speakers"],
+            "sample_rate": model_info["sample_rate"],
+            "speaker_names": model_info["speaker_names"],
+        })
+
+    voices.sort(key=lambda voice: (voice["locale"].lower(), voice["name"].lower()))
+    return voices
+
+
+def tts_settings_snapshot() -> dict:
+    settings = _app_settings()
+
+    piper_binary = (
+        str(settings.value("tts/piper_binary", "") or "").strip()
+        or find_piper_binary()
+    )
+    voices_dir = (
+        str(settings.value("tts/piper_voices_dir", "") or "").strip()
+        or default_piper_voices_dir()
+    )
+    voices = find_piper_voices(voices_dir)
+
+    saved_backend = str(settings.value("tts/backend", "") or "").strip().lower()
+    if saved_backend not in (TTS_BACKEND_AUTO, TTS_BACKEND_PIPER):
+        saved_backend = (
+            TTS_BACKEND_PIPER
+            if piper_binary and not system_tts_available()
+            else TTS_BACKEND_AUTO
+        )
+
+    saved_voice = str(settings.value("tts/piper_voice", "") or "").strip()
+    voice_names = {voice["name"] for voice in voices}
+    if saved_voice not in voice_names:
+        saved_voice = voices[0]["name"] if voices else ""
+
+    def read_float(key: str, default: float, minimum: float, maximum: float) -> float:
+        try:
+            value = float(settings.value(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return min(maximum, max(minimum, value))
+
+    def read_int(key: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            value = int(settings.value(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return min(maximum, max(minimum, value))
+
+    speaker = read_int("tts/piper_speaker", 0, 0, 999)
+    if voices:
+        selected = next((voice for voice in voices if voice["name"] == saved_voice), None)
+        if selected is not None:
+            speaker = min(speaker, max(0, selected["num_speakers"] - 1))
+
+    return {
+        "backend": saved_backend,
+        "piper_binary": piper_binary,
+        "piper_voices_dir": voices_dir,
+        "piper_voice": saved_voice,
+        "piper_speed": read_float("tts/piper_speed", PIPER_SPEED_DEFAULT, 0.25, 4.0),
+        "piper_speaker": speaker,
+        "piper_noise_scale": read_float(
+            "tts/piper_noise_scale", PIPER_NOISE_SCALE_DEFAULT, 0.0, 1.0
+        ),
+        "piper_noise_w": read_float("tts/piper_noise_w", PIPER_NOISE_W_DEFAULT, 0.0, 1.0),
+        "piper_sentence_silence": read_float(
+            "tts/piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT, 0.0, 10.0
+        ),
+    }
+
+
+def save_tts_settings(config: dict):
+    settings = _app_settings()
+    settings.setValue("tts/backend", config.get("backend", TTS_BACKEND_AUTO))
+    settings.setValue("tts/piper_binary", config.get("piper_binary", ""))
+    settings.setValue("tts/piper_voices_dir", config.get("piper_voices_dir", ""))
+    settings.setValue("tts/piper_voice", config.get("piper_voice", ""))
+    settings.setValue("tts/piper_speed", config.get("piper_speed", PIPER_SPEED_DEFAULT))
+    settings.setValue("tts/piper_speaker", config.get("piper_speaker", 0))
+    settings.setValue(
+        "tts/piper_noise_scale", config.get("piper_noise_scale", PIPER_NOISE_SCALE_DEFAULT)
+    )
+    settings.setValue("tts/piper_noise_w", config.get("piper_noise_w", PIPER_NOISE_W_DEFAULT))
+    settings.setValue(
+        "tts/piper_sentence_silence",
+        config.get("piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT),
+    )
+    settings.sync()
+
+
 # --- Offline OS TTS Engine ---
 
 class OfflineTTSEngine:
-    """Zero-dependency offline TTS wrapper for macOS (`say`), Windows (`System.Speech`), and Linux (`espeak-ng`/`espeak`)."""
+    """Offline TTS wrapper supporting Piper and macOS/Windows/Linux system engines."""
 
     @staticmethod
-    def list_voices() -> list[tuple[str, str]]:
-        """Returns list of (voice_id, display_label) available on the current OS."""
+    def list_voices(config: dict | None = None) -> list[tuple[str, str]]:
+        """Returns list of (voice_id, display_label) for the configured TTS backend."""
+        config = config or tts_settings_snapshot()
+        if config.get("backend") == TTS_BACKEND_PIPER:
+            return [
+                (voice["name"], voice["label"])
+                for voice in find_piper_voices(config.get("piper_voices_dir", ""))
+            ]
+
         system = platform.system()
         voices: list[tuple[str, str]] = []
 
@@ -193,28 +433,162 @@ class OfflineTTSEngine:
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0][1]
 
+    @staticmethod
+    def resolve_piper_voice(lang_code: str, voices: list[dict]) -> str:
+        if not lang_code or not voices:
+            return ""
+        target = lang_code.strip().lower().replace("-", "_")
+        primary = target.split("_")[0]
+
+        exact = [
+            voice for voice in voices
+            if voice.get("locale", "").lower() == target
+        ]
+        if exact:
+            return exact[0]["name"]
+
+        prefix = [
+            voice for voice in voices
+            if voice.get("locale", "").lower().split("_")[0] == primary
+        ]
+        if prefix:
+            return prefix[0]["name"]
+        return ""
+
+    @classmethod
+    def _synthesize_with_piper(
+        cls,
+        clean_text: str,
+        raw_wav_path: str,
+        lang_code: str,
+        voice_id: str,
+        config: dict
+    ):
+        binary = str(config.get("piper_binary") or "").strip() or find_piper_binary()
+        if binary and not os.path.isfile(binary):
+            binary = shutil.which(binary) or binary
+        if not binary or not os.path.isfile(binary):
+            raise RuntimeError(
+                "Piper TTS binary not found.\n\n"
+                "Install 'piper-tts' or set its path in Settings > TTS."
+            )
+
+        voices = find_piper_voices(config.get("piper_voices_dir", ""))
+
+        chosen = voice_id.strip()
+        if chosen in ("", "__system__"):
+            chosen = cls.resolve_piper_voice(lang_code, voices)
+            if not chosen:
+                chosen = str(config.get("piper_voice") or "").strip()
+        if not chosen and voices:
+            chosen = voices[0]["name"]
+        if not chosen:
+            raise RuntimeError(
+                "No Piper voice selected.\n\n"
+                "Choose a voice in Settings > TTS or install a Piper model."
+            )
+
+        voice = next((item for item in voices if item["name"] == chosen), None)
+        if voice is not None:
+            model_path = voice["path"]
+            json_path = voice["json_path"]
+        else:
+            model_path = os.path.abspath(os.path.expanduser(chosen))
+            if not os.path.isfile(model_path) or not model_path.lower().endswith(".onnx"):
+                raise RuntimeError(
+                    f"Piper voice model not found: {chosen}\n\n"
+                    "Check the voice folder in Settings > TTS."
+                )
+            json_path = model_path + ".json"
+            if not os.path.isfile(json_path):
+                json_path = ""
+
+        cmd = [binary, "-m", model_path, "-f", raw_wav_path]
+        if json_path and os.path.isfile(json_path):
+            cmd.extend(["-c", json_path])
+
+        speed = float(config.get("piper_speed", PIPER_SPEED_DEFAULT) or PIPER_SPEED_DEFAULT)
+        speed = min(4.0, max(0.25, speed))
+        length_scale = 1.0 / speed
+        if abs(length_scale - 1.0) > 1e-6:
+            cmd.extend(["--length-scale", f"{length_scale:.3f}"])
+
+        speaker = int(config.get("piper_speaker", 0) or 0)
+        if voice is not None:
+            max_speaker = max(0, int(voice.get("num_speakers", 1)) - 1)
+        else:
+            max_speaker = max(0, int(piper_model_info(model_path)["num_speakers"]) - 1)
+        speaker = min(speaker, max_speaker)
+        if speaker > 0:
+            cmd.extend(["--speaker", str(speaker)])
+
+        cmd.extend([
+            "--noise-scale",
+            f"{float(config.get('piper_noise_scale', PIPER_NOISE_SCALE_DEFAULT)):.3f}",
+            "--noise-w-scale",
+            f"{float(config.get('piper_noise_w', PIPER_NOISE_W_DEFAULT)):.3f}",
+            "--sentence-silence",
+            f"{float(config.get('piper_sentence_silence', PIPER_SENTENCE_SILENCE_DEFAULT)):.3f}",
+        ])
+
+        try:
+            result = subprocess.run(
+                cmd,
+                input=clean_text + "\n",
+                text=True,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE
+            )
+        except subprocess.CalledProcessError as exc:
+            details = [
+                line for line in (exc.stderr or "").strip().splitlines() if line.strip()
+            ]
+            detail = "\n".join(details[-5:]) or f"Exit code {exc.returncode}"
+            raise RuntimeError(f"Piper TTS failed:\n\n{detail}") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Could not start Piper TTS:\n\n{exc}") from exc
+
+        if not os.path.isfile(raw_wav_path) or os.path.getsize(raw_wav_path) == 0:
+            raise RuntimeError("Piper TTS produced no audio output.")
+
     @classmethod
     def synthesize_to_wav(
         cls,
         text: str,
         out_wav_path: str,
         lang_code: str = "",
-        voice_id: str = ""
+        voice_id: str = "",
+        config: dict | None = None
     ):
         """Synthesizes `text` offline and writes a normalized 44.1kHz stereo PCM WAV file."""
         clean_text = re.sub(r"\s+", " ", text).strip()
         if not clean_text:
             raise ValueError("Empty text passed to TTS.")
 
+        config = config or tts_settings_snapshot()
+        use_piper = config.get("backend") == TTS_BACKEND_PIPER
+
         system = platform.system()
         chosen_voice = voice_id.strip()
-        if not chosen_voice and lang_code and chosen_voice != "__system__":
-            chosen_voice = cls.resolve_voice_for_language(lang_code, cls.list_voices())
+        if (
+            not use_piper
+            and not chosen_voice
+            and lang_code
+            and chosen_voice != "__system__"
+        ):
+            chosen_voice = cls.resolve_voice_for_language(
+                lang_code, cls.list_voices(config)
+            )
 
         raw_temp = out_wav_path + ".raw_tts.wav"
 
         try:
-            if system == "Darwin":
+            if use_piper:
+                cls._synthesize_with_piper(
+                    clean_text, raw_temp, lang_code, voice_id, config
+                )
+            elif system == "Darwin":
                 if not shutil.which("say"):
                     raise RuntimeError("macOS 'say' command not found.")
                 cmd = ["say", "-o", raw_temp, "--data-format=LEI16@22050"]
@@ -249,7 +623,8 @@ class OfflineTTSEngine:
                 espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
                 if not espeak_bin:
                     raise RuntimeError(
-                        "No offline TTS engine found. Install 'espeak-ng' (or 'espeak') on Linux."
+                        "No system TTS engine found.\n\n"
+                        "Install 'espeak-ng' (or 'espeak'), or select Piper in Settings > TTS."
                     )
                 cmd = [espeak_bin, "-w", raw_temp]
                 voice_arg = "" if chosen_voice == "__system__" else (chosen_voice or lang_code.strip())
@@ -650,6 +1025,7 @@ class AudioExportWorker(QThread):
         line_pause_sec = self.options["line_pause_ms"] / 1000.0
         tts_lang = self.options["tts_lang"]
         tts_voice = self.options["tts_voice"]
+        tts_config = self.options.get("tts_config") or tts_settings_snapshot()
 
         needs_orig = "orig" in sequence
         needs_trans = "trans" in sequence
@@ -711,7 +1087,8 @@ class AudioExportWorker(QThread):
                             text=item["translation"],
                             out_wav_path=wav_path,
                             lang_code=tts_lang,
-                            voice_id=tts_voice
+                            voice_id=tts_voice,
+                            config=tts_config
                         )
                         item["tts_wav"] = wav_path
 
@@ -969,13 +1346,7 @@ class ExportAudioClipsDialog(QDialog):
         self.combo_sequence.setCurrentIndex(1 if has_translations else 0)
 
         self.combo_voice = QComboBox()
-        auto_label = (
-            f"Auto (best match for '{translation_lang}')" if translation_lang else "Auto (OS system default)"
-        )
-        self.combo_voice.addItem(auto_label, "")
-        self.combo_voice.addItem("OS System Default Voice (exact Terminal 'say' default)", "__system__")
-        for voice_id, voice_label in OfflineTTSEngine.list_voices():
-            self.combo_voice.addItem(voice_label, voice_id)
+        self._populate_voice_combo()
 
         self.spin_leading_silence = QSpinBox()
         self.spin_leading_silence.setRange(0, 30000)
@@ -1005,9 +1376,17 @@ class ExportAudioClipsDialog(QDialog):
         self.spin_padding.setValue(0)
         self.spin_padding.setSuffix(" ms")
 
+        voice_row = QWidget()
+        voice_layout = QHBoxLayout(voice_row)
+        voice_layout.setContentsMargins(0, 0, 0, 0)
+        voice_layout.addWidget(self.combo_voice, 1)
+        self.btn_configure_tts = QPushButton("Configure TTS...")
+        self.btn_configure_tts.clicked.connect(self._configure_tts)
+        voice_layout.addWidget(self.btn_configure_tts)
+
         form.addRow("Export Mode:", self.combo_mode)
         form.addRow("Line Sequence:", self.combo_sequence)
-        form.addRow("Offline TTS Voice:", self.combo_voice)
+        form.addRow("TTS Voice:", voice_row)
         form.addRow("Leading Silence:", self.spin_leading_silence)
         form.addRow("Between-Segment Pause:", self.spin_seg_pause)
         form.addRow("Between-Line Pause:", self.spin_line_pause)
@@ -1036,6 +1415,53 @@ class ExportAudioClipsDialog(QDialog):
         self.spin_line_pause.valueChanged.connect(self._update_state)
 
         self._update_state()
+
+    def _populate_voice_combo(self):
+        previous = self.combo_voice.currentData()
+        config = tts_settings_snapshot()
+        self._tts_config = config
+
+        auto_label = (
+            f"Auto (best match for '{self._translation_lang}')"
+            if self._translation_lang
+            else "Auto (best match for the language)"
+        )
+
+        self.combo_voice.blockSignals(True)
+        self.combo_voice.clear()
+        self.combo_voice.addItem(auto_label, "")
+
+        if config.get("backend") == TTS_BACKEND_PIPER:
+            for voice_id, voice_label in OfflineTTSEngine.list_voices(config):
+                self.combo_voice.addItem(voice_label, voice_id)
+
+            preferred = previous if previous not in (None, "", "__system__") else ""
+            if not preferred:
+                preferred = str(config.get("piper_voice") or "")
+            index = self.combo_voice.findData(preferred)
+            if index < 0 and self.combo_voice.count() > 1:
+                index = 1
+            if index >= 0:
+                self.combo_voice.setCurrentIndex(index)
+        else:
+            self.combo_voice.addItem(
+                "OS System Default Voice (exact Terminal 'say' default)", "__system__"
+            )
+            for voice_id, voice_label in OfflineTTSEngine.list_voices(config):
+                self.combo_voice.addItem(voice_label, voice_id)
+
+            if previous is not None:
+                index = self.combo_voice.findData(previous)
+                if index >= 0:
+                    self.combo_voice.setCurrentIndex(index)
+
+        self.combo_voice.blockSignals(False)
+
+    def _configure_tts(self):
+        dlg = TTSSettingsDialog(self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._populate_voice_combo()
+            self._update_state()
 
     def _update_state(self):
         mode = str(self.combo_mode.currentData())
@@ -1086,7 +1512,511 @@ class ExportAudioClipsDialog(QDialog):
             "line_pause_ms": self.spin_line_pause.value(),
             "tts_lang": self._translation_lang,
             "tts_voice": str(self.combo_voice.currentData() or ""),
+            "tts_config": tts_settings_snapshot(),
         }
+
+
+# --- TTS Settings & Preview ---
+
+class TTSPreviewWorker(QThread):
+    preview_ready = pyqtSignal(str)
+    preview_failed = pyqtSignal(str)
+
+    def __init__(self, text: str, config: dict, parent=None):
+        super().__init__(parent)
+        self.text = text
+        self.config = dict(config)
+        self._cancelled = False
+        self.preview_path = ""
+
+    def cancel(self):
+        self._cancelled = True
+
+    @staticmethod
+    def _remove(path: str):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def run(self):
+        fd, path = tempfile.mkstemp(prefix="sub_editor_tts_", suffix=".wav")
+        os.close(fd)
+        self.preview_path = path
+        try:
+            if self._cancelled:
+                self._remove(path)
+                return
+            OfflineTTSEngine.synthesize_to_wav(
+                text=self.text,
+                out_wav_path=path,
+                lang_code="",
+                voice_id=str(self.config.get("piper_voice") or ""),
+                config=self.config,
+            )
+            if self._cancelled:
+                self._remove(path)
+                return
+            self.preview_ready.emit(path)
+        except Exception as exc:
+            self._remove(path)
+            if not self._cancelled:
+                self.preview_failed.emit(str(exc))
+
+
+class TTSSettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("TTS Settings")
+        self.resize(700, 700)
+
+        self._config = tts_settings_snapshot()
+        self._preview_worker: TTSPreviewWorker | None = None
+        self._preview_path = ""
+
+        self._preview_player = QMediaPlayer(self)
+        self._preview_audio = QAudioOutput(self)
+        self._preview_player.setAudioOutput(self._preview_audio)
+        self._preview_player.playbackStateChanged.connect(self._on_player_state_changed)
+        self._preview_player.errorOccurred.connect(self._on_player_error)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        backend_form = QFormLayout()
+        backend_form.setSpacing(8)
+        self.combo_backend = QComboBox()
+        self.combo_backend.addItem("Auto (system default)", TTS_BACKEND_AUTO)
+        self.combo_backend.addItem("Piper (local)", TTS_BACKEND_PIPER)
+        backend_form.addRow("TTS Backend:", self.combo_backend)
+        layout.addLayout(backend_form)
+
+        piper_group = QGroupBox("Piper")
+        piper_layout = QVBoxLayout(piper_group)
+        piper_layout.setSpacing(8)
+
+        piper_form = QFormLayout()
+        piper_form.setSpacing(8)
+
+        self.edit_piper_binary = QLineEdit()
+        self.edit_piper_binary.setPlaceholderText("Path to piper-tts")
+        self.btn_browse_piper = QPushButton("Browse...")
+        binary_row = QWidget()
+        binary_layout = QHBoxLayout(binary_row)
+        binary_layout.setContentsMargins(0, 0, 0, 0)
+        binary_layout.addWidget(self.edit_piper_binary, 1)
+        binary_layout.addWidget(self.btn_browse_piper)
+        self.lbl_binary_status = QLabel("")
+        self.lbl_binary_status.setWordWrap(True)
+        self.lbl_binary_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        piper_form.addRow("Binary:", binary_row)
+        piper_form.addRow("", self.lbl_binary_status)
+
+        self.edit_voices_dir = QLineEdit()
+        self.edit_voices_dir.setPlaceholderText("Piper voices folder")
+        self.btn_browse_voices_dir = QPushButton("Browse...")
+        self.btn_refresh_voices = QPushButton("Refresh")
+        voices_row = QWidget()
+        voices_layout = QHBoxLayout(voices_row)
+        voices_layout.setContentsMargins(0, 0, 0, 0)
+        voices_layout.addWidget(self.edit_voices_dir, 1)
+        voices_layout.addWidget(self.btn_browse_voices_dir)
+        voices_layout.addWidget(self.btn_refresh_voices)
+        piper_form.addRow("Voices Folder:", voices_row)
+
+        self.combo_piper_voice = QComboBox()
+        self.combo_piper_voice.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        piper_form.addRow("Voice:", self.combo_piper_voice)
+
+        self.lbl_voice_info = QLabel("")
+        self.lbl_voice_info.setWordWrap(True)
+        self.lbl_voice_info.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        piper_form.addRow("", self.lbl_voice_info)
+
+        self.spin_speed = QDoubleSpinBox()
+        self.spin_speed.setRange(0.25, 4.0)
+        self.spin_speed.setDecimals(2)
+        self.spin_speed.setSingleStep(0.05)
+        self.spin_speed.setSuffix("x")
+        piper_form.addRow("Speed:", self.spin_speed)
+
+        self.spin_speaker = QSpinBox()
+        self.spin_speaker.setRange(0, 0)
+        piper_form.addRow("Speaker ID:", self.spin_speaker)
+
+        self.spin_noise_scale = QDoubleSpinBox()
+        self.spin_noise_scale.setRange(0.0, 1.0)
+        self.spin_noise_scale.setDecimals(3)
+        self.spin_noise_scale.setSingleStep(0.01)
+        piper_form.addRow("Noise Scale:", self.spin_noise_scale)
+
+        self.spin_noise_w = QDoubleSpinBox()
+        self.spin_noise_w.setRange(0.0, 1.0)
+        self.spin_noise_w.setDecimals(3)
+        self.spin_noise_w.setSingleStep(0.01)
+        piper_form.addRow("Noise W Scale:", self.spin_noise_w)
+
+        self.spin_sentence_silence = QDoubleSpinBox()
+        self.spin_sentence_silence.setRange(0.0, 10.0)
+        self.spin_sentence_silence.setDecimals(2)
+        self.spin_sentence_silence.setSingleStep(0.1)
+        self.spin_sentence_silence.setSuffix(" s")
+        piper_form.addRow("Sentence Silence:", self.spin_sentence_silence)
+
+        piper_layout.addLayout(piper_form)
+        layout.addWidget(piper_group)
+
+        test_group = QGroupBox("Test")
+        test_layout = QVBoxLayout(test_group)
+        test_layout.setSpacing(8)
+
+        self.edit_test_text = QPlainTextEdit()
+        self.edit_test_text.setPlaceholderText("Type text to preview...")
+        self.edit_test_text.setPlainText(
+            "Hello! This is a text-to-speech preview from Subtitle Editor."
+        )
+        self.edit_test_text.setFixedHeight(90)
+        test_layout.addWidget(self.edit_test_text)
+
+        test_buttons = QHBoxLayout()
+        self.btn_play_preview = QPushButton("Play Preview")
+        self.btn_stop_preview = QPushButton("Stop")
+        self.btn_save_preview = QPushButton("Save Preview WAV...")
+        self.btn_save_preview.setEnabled(False)
+        test_buttons.addWidget(self.btn_play_preview)
+        test_buttons.addWidget(self.btn_stop_preview)
+        test_buttons.addWidget(self.btn_save_preview)
+        test_buttons.addStretch()
+        test_layout.addLayout(test_buttons)
+
+        self.lbl_test_status = QLabel("Ready.")
+        self.lbl_test_status.setWordWrap(True)
+        self.lbl_test_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        test_layout.addWidget(self.lbl_test_status)
+        layout.addWidget(test_group)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self._load_config(self._config)
+
+        self.combo_backend.currentIndexChanged.connect(self._on_backend_changed)
+        self.edit_piper_binary.editingFinished.connect(self._update_binary_status)
+        self.edit_voices_dir.editingFinished.connect(self._on_voices_dir_changed)
+        self.btn_browse_piper.clicked.connect(self._browse_piper_binary)
+        self.btn_browse_voices_dir.clicked.connect(self._browse_voices_dir)
+        self.btn_refresh_voices.clicked.connect(self._refresh_voices)
+        self.combo_piper_voice.currentIndexChanged.connect(self._update_voice_info)
+        self.btn_play_preview.clicked.connect(self._play_preview)
+        self.btn_stop_preview.clicked.connect(self._stop_preview)
+        self.btn_save_preview.clicked.connect(self._save_preview)
+
+        self._update_binary_status()
+        self._on_backend_changed()
+
+    def _load_config(self, config: dict):
+        backend_index = self.combo_backend.findData(config.get("backend", TTS_BACKEND_AUTO))
+        if backend_index >= 0:
+            self.combo_backend.setCurrentIndex(backend_index)
+
+        self.edit_piper_binary.setText(str(config.get("piper_binary", "") or ""))
+        self.edit_voices_dir.setText(str(config.get("piper_voices_dir", "") or ""))
+        self.spin_speed.setValue(float(config.get("piper_speed", PIPER_SPEED_DEFAULT)))
+        self.spin_noise_scale.setValue(
+            float(config.get("piper_noise_scale", PIPER_NOISE_SCALE_DEFAULT))
+        )
+        self.spin_noise_w.setValue(
+            float(config.get("piper_noise_w", PIPER_NOISE_W_DEFAULT))
+        )
+        self.spin_sentence_silence.setValue(
+            float(config.get("piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT))
+        )
+        self._refresh_voices(str(config.get("piper_voice", "") or ""))
+        self.spin_speaker.setValue(int(config.get("piper_speaker", 0) or 0))
+
+    def _on_backend_changed(self, *_args):
+        backend = str(self.combo_backend.currentData())
+        if backend == TTS_BACKEND_AUTO and not system_tts_available():
+            self.lbl_test_status.setText(
+                "The Auto backend has no system TTS engine on this machine. "
+                "Select Piper, or install espeak-ng."
+            )
+        elif self.lbl_test_status.text().startswith("The Auto backend"):
+            self.lbl_test_status.setText("Ready.")
+
+    def _resolved_piper_binary(self) -> str:
+        binary = self.edit_piper_binary.text().strip()
+        if not binary:
+            return ""
+        if os.path.isfile(binary) and os.access(binary, os.X_OK):
+            return binary
+        return shutil.which(binary) or ""
+
+    def _update_binary_status(self):
+        binary = self.edit_piper_binary.text().strip()
+        resolved = self._resolved_piper_binary()
+        if not binary:
+            text = "Not found. Install piper-tts or browse to its executable."
+        elif not resolved:
+            text = "File not found or not executable."
+        else:
+            text = f"Found: {resolved}"
+        self.lbl_binary_status.setText(text)
+
+    def _browse_piper_binary(self):
+        start_dir = os.path.dirname(self.edit_piper_binary.text().strip()) or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select piper-tts Binary", start_dir, "All Files (*)"
+        )
+        if path:
+            self.edit_piper_binary.setText(path)
+            self._update_binary_status()
+
+    def _browse_voices_dir(self):
+        start_dir = self.edit_voices_dir.text().strip() or default_piper_voices_dir()
+        path = QFileDialog.getExistingDirectory(
+            self, "Select Piper Voices Folder", start_dir
+        )
+        if path:
+            self.edit_voices_dir.setText(path)
+            self._refresh_voices()
+
+    def _on_voices_dir_changed(self):
+        self._refresh_voices()
+
+    def _refresh_voices(self, select_name: str = ""):
+        if not isinstance(select_name, str):
+            select_name = ""
+        current = select_name or str(self.combo_piper_voice.currentData() or "")
+        voices = find_piper_voices(self.edit_voices_dir.text().strip())
+
+        self.combo_piper_voice.blockSignals(True)
+        self.combo_piper_voice.clear()
+        if voices:
+            for voice in voices:
+                self.combo_piper_voice.addItem(voice["label"], voice["name"])
+            index = self.combo_piper_voice.findData(current)
+            if index < 0:
+                index = self.combo_piper_voice.findData(
+                    str(self._config.get("piper_voice", "") or "")
+                )
+            self.combo_piper_voice.setCurrentIndex(index if index >= 0 else 0)
+        else:
+            self.combo_piper_voice.addItem("No Piper voices found in this folder", "")
+        self.combo_piper_voice.blockSignals(False)
+        self._update_voice_info()
+
+    def _current_voice(self) -> str:
+        data = self.combo_piper_voice.currentData()
+        return str(data).strip() if data else ""
+
+    def _voice_model_path(self) -> str:
+        voice = self._current_voice()
+        if not voice:
+            return ""
+        return os.path.join(self.edit_voices_dir.text().strip(), voice + ".onnx")
+
+    def _update_voice_info(self, *_args):
+        voice = self._current_voice()
+        model_path = self._voice_model_path()
+        if not voice or not model_path or not os.path.isfile(model_path):
+            self.lbl_voice_info.setText("No Piper voice selected.")
+            self.spin_speaker.setRange(0, 0)
+            self.spin_speaker.setValue(0)
+            self.spin_speaker.setEnabled(False)
+            return
+
+        info = piper_model_info(model_path)
+        max_speaker = max(0, int(info["num_speakers"]) - 1)
+        self.spin_speaker.setRange(0, max_speaker)
+        self.spin_speaker.setEnabled(max_speaker > 0)
+        if self.spin_speaker.value() > max_speaker:
+            self.spin_speaker.setValue(max_speaker)
+
+        bits: list[str] = []
+        sample_rate = int(info["sample_rate"] or 0)
+        if sample_rate > 0:
+            bits.append(f"{sample_rate:,} Hz")
+        bits.append(f"{info['num_speakers']} speaker(s)")
+
+        speaker_names = info.get("speaker_names") or {}
+        if speaker_names:
+            names = ", ".join(
+                f"{speaker_id}={name}"
+                for speaker_id, name in sorted(speaker_names.items())[:8]
+            )
+            bits.append(f"IDs: {names}")
+        self.lbl_voice_info.setText(" · ".join(bits))
+
+    def _current_config(self) -> dict:
+        return {
+            "backend": str(self.combo_backend.currentData()),
+            "piper_binary": self.edit_piper_binary.text().strip(),
+            "piper_voices_dir": self.edit_voices_dir.text().strip(),
+            "piper_voice": self._current_voice(),
+            "piper_speed": self.spin_speed.value(),
+            "piper_speaker": self.spin_speaker.value(),
+            "piper_noise_scale": self.spin_noise_scale.value(),
+            "piper_noise_w": self.spin_noise_w.value(),
+            "piper_sentence_silence": self.spin_sentence_silence.value(),
+        }
+
+    def _play_preview(self):
+        text = self.edit_test_text.toPlainText().strip()
+        if not text:
+            self.lbl_test_status.setText("Enter some text to preview.")
+            return
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self.lbl_test_status.setText("A preview is already being generated.")
+            return
+
+        self._preview_player.stop()
+        self._discard_preview_file()
+        self.btn_save_preview.setEnabled(False)
+
+        config = self._current_config()
+        if config["backend"] == TTS_BACKEND_PIPER:
+            if not self._resolved_piper_binary():
+                QMessageBox.warning(
+                    self, "Piper Binary Missing",
+                    "Select a valid piper-tts binary before previewing."
+                )
+                return
+            model_path = self._voice_model_path()
+            if not config["piper_voice"] or not model_path or not os.path.isfile(model_path):
+                QMessageBox.warning(
+                    self, "Piper Voice Missing",
+                    "Select an installed Piper voice before previewing."
+                )
+                return
+
+        self.btn_play_preview.setEnabled(False)
+        self.lbl_test_status.setText("Synthesizing preview...")
+
+        worker = TTSPreviewWorker(text, config, parent=self)
+        self._preview_worker = worker
+        worker.preview_ready.connect(self._on_preview_ready)
+        worker.preview_failed.connect(self._on_preview_failed)
+        worker.finished.connect(lambda: self._on_preview_worker_finished(worker))
+        worker.start()
+
+    def _on_preview_ready(self, path: str):
+        self._preview_path = path
+        self._preview_player.setSource(QUrl.fromLocalFile(path))
+        self._preview_player.play()
+        self.lbl_test_status.setText("Playing preview...")
+        self.btn_save_preview.setEnabled(True)
+        self.btn_play_preview.setEnabled(True)
+
+    def _on_preview_failed(self, message: str):
+        self.lbl_test_status.setText(message)
+        self.btn_play_preview.setEnabled(True)
+
+    def _on_preview_worker_finished(self, worker: TTSPreviewWorker):
+        if self._preview_worker is worker:
+            self._preview_worker = None
+        self.btn_play_preview.setEnabled(True)
+
+    def _on_player_state_changed(self, state):
+        if (
+            state == QMediaPlayer.PlaybackState.StoppedState
+            and self.lbl_test_status.text() == "Playing preview..."
+        ):
+            self.lbl_test_status.setText("Preview finished.")
+
+    def _on_player_error(self, _error, message: str):
+        if message:
+            self.lbl_test_status.setText(f"Playback error: {message}")
+
+    def _stop_preview(self):
+        self._preview_player.stop()
+        worker = self._preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+        self.lbl_test_status.setText("Preview stopped.")
+
+    def _discard_preview_file(self):
+        path = self._preview_path
+        self._preview_path = ""
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _save_preview(self):
+        if not self._preview_path or not os.path.isfile(self._preview_path):
+            self.lbl_test_status.setText("Generate a preview before saving.")
+            return
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save TTS Preview",
+            "tts_preview.wav",
+            "WAV Files (*.wav)"
+        )
+        if not target:
+            return
+        try:
+            shutil.copyfile(self._preview_path, target)
+            self.lbl_test_status.setText(f"Saved preview to {target}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Save Failed", f"Could not save the preview:\n{exc}")
+
+    def accept(self):
+        config = self._current_config()
+        if config["backend"] == TTS_BACKEND_PIPER:
+            if not self._resolved_piper_binary():
+                QMessageBox.warning(
+                    self, "Piper Binary Missing",
+                    "Select a valid, executable piper-tts binary."
+                )
+                return
+            voices_dir = config["piper_voices_dir"]
+            if not voices_dir or not os.path.isdir(voices_dir):
+                QMessageBox.warning(
+                    self, "Voices Folder Missing",
+                    "Select the folder containing your Piper voice models."
+                )
+                return
+            model_path = self._voice_model_path()
+            if not config["piper_voice"] or not model_path or not os.path.isfile(model_path):
+                QMessageBox.warning(
+                    self, "Piper Voice Missing",
+                    "Select an installed Piper voice model."
+                )
+                return
+            if not os.path.isfile(model_path + ".json"):
+                QMessageBox.warning(
+                    self, "Voice Config Missing",
+                    f"Missing voice configuration:\n{model_path}.json"
+                )
+                return
+
+        save_tts_settings(config)
+        super().accept()
+
+    def done(self, result):
+        self._preview_player.stop()
+        worker = self._preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(15000)
+        self._preview_worker = None
+        self._discard_preview_file()
+        super().done(result)
 
 
 # --- Language Metadata Dialog ---
@@ -3537,6 +4467,19 @@ class SubtitleEditor(QMainWindow):
         tools_menu.addAction(act_offset)
         tools_menu.addAction(act_extend)
         tools_menu.addAction(act_merge_short)
+
+        # --- Settings Menu ---
+        settings_menu = self.menuBar().addMenu("&Settings")
+
+        act_tts_settings = QAction("TTS...", self)
+        act_tts_settings.setShortcut(QKeySequence("Ctrl+,"))
+        act_tts_settings.triggered.connect(self.open_tts_settings_dialog)
+
+        settings_menu.addAction(act_tts_settings)
+
+    def open_tts_settings_dialog(self):
+        dlg = TTSSettingsDialog(self)
+        dlg.exec()
 
     def _update_language_menu_label(self):
         src = self.source_lang or "unset"
