@@ -1337,13 +1337,12 @@ class ExportAudioClipsDialog(QDialog):
         self.combo_mode = QComboBox()
         for label, mode in self.MODES:
             self.combo_mode.addItem(label, mode)
-        self.combo_mode.setCurrentIndex(0 if has_translations else 1)
+        self.combo_mode.setCurrentIndex(0)
 
         self.combo_sequence = QComboBox()
         for label, tokens in self.SEQUENCES:
             self.combo_sequence.addItem(label, tokens)
-        # Default to "Original -> Pause -> Translation (TTS)" when translations exist
-        self.combo_sequence.setCurrentIndex(1 if has_translations else 0)
+        self.combo_sequence.setCurrentIndex(2)
 
         self.combo_voice = QComboBox()
         self._populate_voice_combo()
@@ -1351,7 +1350,7 @@ class ExportAudioClipsDialog(QDialog):
         self.spin_leading_silence = QSpinBox()
         self.spin_leading_silence.setRange(0, 30000)
         self.spin_leading_silence.setSingleStep(100)
-        self.spin_leading_silence.setValue(0)
+        self.spin_leading_silence.setValue(1000)
         self.spin_leading_silence.setSuffix(" ms")
 
         self.spin_seg_pause = QSpinBox()
@@ -1369,11 +1368,12 @@ class ExportAudioClipsDialog(QDialog):
         self.combo_format = QComboBox()
         for label, ext in self.FORMATS:
             self.combo_format.addItem(label, ext)
+        self.combo_format.setCurrentIndex(max(0, self.combo_format.findData("mp3")))
 
         self.spin_padding = QSpinBox()
         self.spin_padding.setRange(0, 5000)
         self.spin_padding.setSingleStep(25)
-        self.spin_padding.setValue(0)
+        self.spin_padding.setValue(200)
         self.spin_padding.setSuffix(" ms")
 
         voice_row = QWidget()
