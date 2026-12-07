@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import platform
 import subprocess
+import urllib.request
 import numpy as np
 import pyqtgraph as pg
 
@@ -27,7 +28,9 @@ from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtGui import QAction, QKeySequence, QColor, QBrush, QOpenGLContext
-from PyQt6.QtCore import Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, QSettings, pyqtSignal
+)
 
 try:
     locale.setlocale(locale.LC_NUMERIC, "C")
@@ -270,6 +273,167 @@ class OfflineTTSEngine:
                     os.remove(raw_temp)
                 except OSError:
                     pass
+
+
+# --- Local whisper.cpp Speech-to-Text ---
+
+WHISPER_MODEL_REPO_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin"
+WHISPER_MODEL_CHOICES: list[tuple[str, str, int]] = [
+    ("tiny", "Tiny (75 MB)", 75_000_000),
+    ("base", "Base (142 MB)", 142_000_000),
+    ("small", "Small (466 MB)", 466_000_000),
+    ("medium", "Medium (1.5 GB)", 1_500_000_000),
+    ("large-v3-turbo", "Large v3 Turbo (1.6 GB) — recommended", 1_550_000_000),
+    ("large-v3", "Large v3 (3.1 GB)", 3_100_000_000),
+]
+APP_SETTINGS_ORG = "SubtitleEditor"
+APP_SETTINGS_APP = "SubtitleEditor"
+
+
+def _app_settings() -> QSettings:
+    return QSettings(APP_SETTINGS_ORG, APP_SETTINGS_APP)
+
+
+def _whisper_models_dir() -> str:
+    data_home = os.environ.get("XDG_DATA_HOME", "").strip() or os.path.expanduser("~/.local/share")
+    return os.path.join(data_home, "whisper.cpp", "models")
+
+
+def find_whisper_binary() -> str:
+    """Locates a whisper.cpp CLI binary, preferring the saved setting and PATH."""
+    candidates: list[str] = []
+
+    try:
+        saved = str(_app_settings().value("whisper/binary", "") or "").strip()
+    except Exception:
+        saved = ""
+    if saved:
+        candidates.append(saved)
+
+    env_bin = os.environ.get("WHISPER_CPP_BIN", "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+
+    for name in ("whisper-cli", "whisper-cpp", "whisper"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    home = os.path.expanduser("~")
+    candidates.extend([
+        os.path.join(home, "whisper.cpp", "build", "bin", "whisper-cli"),
+        os.path.join(home, "whisper.cpp", "build", "bin", "main"),
+        "/usr/local/bin/whisper-cli",
+        "/usr/bin/whisper-cli",
+        "/opt/homebrew/bin/whisper-cli",
+        "/opt/whisper.cpp/build/bin/whisper-cli",
+    ])
+
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return ""
+
+
+def whisper_binary_version(binary: str) -> str:
+    if not binary or not os.path.isfile(binary):
+        return ""
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+    for line in combined.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def find_whisper_models() -> list[str]:
+    """Returns known ggml model files, sorted from smallest to largest."""
+    seen: set[str] = set()
+    models: list[str] = []
+
+    def add(path: str):
+        if not path:
+            return
+        path = os.path.abspath(os.path.expanduser(path))
+        if path in seen:
+            return
+        if os.path.isfile(path) and path.lower().endswith(".bin"):
+            seen.add(path)
+            models.append(path)
+
+    try:
+        add(str(_app_settings().value("whisper/model", "") or "").strip())
+    except Exception:
+        pass
+    add(os.environ.get("WHISPER_MODEL", "").strip())
+
+    home = os.path.expanduser("~")
+    search_dirs = [
+        _whisper_models_dir(),
+        os.path.join(os.environ.get("XDG_CACHE_HOME", "").strip() or os.path.join(home, ".cache"),
+                     "whisper.cpp", "models"),
+        os.path.join(home, "whisper.cpp", "models"),
+        os.path.join(home, "whisper.cpp"),
+        "/usr/share/whisper.cpp/models",
+        "/usr/local/share/whisper.cpp/models",
+    ]
+    for directory in search_dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        try:
+            for entry in sorted(os.listdir(directory)):
+                if entry.lower().startswith("ggml-") and entry.lower().endswith(".bin"):
+                    add(os.path.join(directory, entry))
+        except OSError:
+            continue
+
+    def sort_key(path: str):
+        name = os.path.basename(path).lower()
+        for idx, (slug, _label, _size) in enumerate(WHISPER_MODEL_CHOICES):
+            if name == f"ggml-{slug}.bin":
+                return (idx, name)
+        return (len(WHISPER_MODEL_CHOICES), name)
+
+    models.sort(key=sort_key)
+    return models
+
+
+def whisper_model_display_name(path: str) -> str:
+    name = os.path.basename(path).lower()
+    for slug, label, _size in WHISPER_MODEL_CHOICES:
+        if name == f"ggml-{slug}.bin":
+            return label
+    return os.path.basename(path)
+
+
+def normalize_generated_subtitles(subtitles: list[dict]) -> list[dict]:
+    """Cleans generated SRT/API output into the app's subtitle dict format."""
+    cleaned: list[dict] = []
+    for sub in subtitles:
+        text = re.sub(r"\s+", " ", sub.get("text", "")).strip()
+        if not text or text.upper() == "[BLANK_AUDIO]":
+            continue
+        start = max(0.0, float(sub.get("start", 0.0)))
+        end = max(start + 0.05, float(sub.get("end", start)))
+        cleaned.append({
+            "start": start,
+            "end": end,
+            "text": text,
+            "translation": "",
+        })
+    cleaned.sort(key=lambda s: s["start"])
+    return cleaned
+
 
 # --- Time, SRT & JSON Helpers ---
 
@@ -1083,6 +1247,833 @@ class MergeShortLinesDialog(QDialog):
                 self.preview_table.setItem(row, col, item)
 
 
+# --- Whisper.cpp Workers & Dialog ---
+
+class WhisperModelDownloadWorker(QThread):
+    progress = pyqtSignal(int, int, int)  # percent (-1 if unknown), downloaded bytes, total bytes
+    download_finished = pyqtSignal(str)   # model path
+    download_failed = pyqtSignal(str)
+    download_cancelled = pyqtSignal()
+
+    def __init__(self, model_name: str, target_dir: str, parent=None):
+        super().__init__(parent)
+        self.model_name = model_name
+        self.target_dir = target_dir
+        self._cancelled = False
+        self._response = None
+
+    def cancel(self):
+        self._cancelled = True
+        response = self._response
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def run(self):
+        os.makedirs(self.target_dir, exist_ok=True)
+        dest_path = os.path.join(self.target_dir, f"ggml-{self.model_name}.bin")
+        partial_path = dest_path + ".part"
+        url = WHISPER_MODEL_REPO_URL.format(name=self.model_name)
+
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "SubtitleEditor/1.0"})
+            with urllib.request.urlopen(request, timeout=60) as response, open(partial_path, "wb") as handle:
+                self._response = response
+                try:
+                    total = int(response.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+
+                downloaded = 0
+                last_emit = 0.0
+                while not self._cancelled:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - last_emit >= 0.2:
+                        percent = int(downloaded * 100 / total) if total > 0 else -1
+                        self.progress.emit(percent, downloaded, total)
+                        last_emit = now
+
+            self._response = None
+            if self._cancelled:
+                if os.path.exists(partial_path):
+                    os.remove(partial_path)
+                self.download_cancelled.emit()
+                return
+
+            if total > 0 and downloaded < total:
+                raise IOError(f"Incomplete download ({downloaded} of {total} bytes).")
+
+            os.replace(partial_path, dest_path)
+            self.progress.emit(100, downloaded, downloaded)
+            self.download_finished.emit(dest_path)
+        except Exception as exc:
+            self._response = None
+            if os.path.exists(partial_path):
+                try:
+                    os.remove(partial_path)
+                except OSError:
+                    pass
+            if self._cancelled:
+                self.download_cancelled.emit()
+            else:
+                self.download_failed.emit(
+                    f"Could not download the Whisper model.\n\n{exc}\n\nURL: {url}"
+                )
+
+
+class WhisperWorker(QThread):
+    progress = pyqtSignal(int, str)          # percent, stage description
+    finished_ok = pyqtSignal(list, str)      # subtitles, auto-detected language
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(
+        self,
+        media_path: str,
+        binary: str,
+        model: str,
+        language: str = "auto",
+        threads: int = 4,
+        use_gpu: bool = True,
+        translate: bool = False,
+        max_len: int = 0,
+        split_on_word: bool = False,
+        vad_model: str = "",
+        parent=None
+    ):
+        super().__init__(parent)
+        self.media_path = media_path
+        self.binary = binary
+        self.model = model
+        self.language = (language or "auto").strip().lower()
+        self.threads = max(1, int(threads))
+        self.use_gpu = use_gpu
+        self.translate = translate
+        self.max_len = max(0, int(max_len))
+        self.split_on_word = split_on_word
+        self.vad_model = vad_model
+        self._cancelled = False
+        self._proc: subprocess.Popen | None = None
+
+    def cancel(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen | None):
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    @staticmethod
+    def _format_stderr(stderr: bytes, max_lines: int = 15) -> str:
+        text = stderr.decode("utf-8", errors="replace").strip()
+        if not text:
+            return ""
+        lines = [line[:500] for line in text.splitlines() if line.strip()]
+        return "\n".join(lines[-max_lines:])
+
+    @staticmethod
+    def _summarize_output(
+        lines: list[str],
+        error_lines: list[str] | None = None,
+        max_lines: int = 8
+    ) -> str:
+        """Prefers actual error lines over whisper.cpp's usage dump."""
+        priority = error_lines if error_lines is not None else [
+            line for line in lines
+            if re.match(r"^(error|fatal)\b", line, re.IGNORECASE)
+            or "failed to" in line.lower()
+        ]
+        chosen = priority[-max_lines:] if priority else lines[-max_lines:]
+        return "\n".join(chosen)
+
+    def run(self):
+        tmp_dir = tempfile.mkdtemp(prefix="sub_editor_whisper_")
+        wav_path = os.path.join(tmp_dir, "audio.wav")
+        out_prefix = os.path.join(tmp_dir, "transcript")
+        try:
+            if not self._extract_audio(wav_path):
+                if self._cancelled:
+                    self.cancelled.emit()
+                return
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            self._transcribe(wav_path, out_prefix)
+        finally:
+            proc = self._proc
+            self._proc = None
+            self._terminate_proc(proc)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _extract_audio(self, wav_path: str) -> bool:
+        self.progress.emit(1, "Extracting audio track with FFmpeg...")
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", self.media_path,
+            "-vn", "-map", "0:a:0",
+            "-ac", "1", "-ar", "16000",
+            "-c:a", "pcm_s16le",
+            wav_path,
+        ]
+
+        stderr = b""
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._proc = proc
+            try:
+                _stdout, stderr = proc.communicate()
+            finally:
+                self._proc = None
+        except FileNotFoundError:
+            if not self._cancelled:
+                self.failed.emit(
+                    "Could not find 'ffmpeg' in system PATH.\n\n"
+                    "FFmpeg is required to extract audio for Whisper."
+                )
+            return False
+        except OSError as exc:
+            if not self._cancelled:
+                self.failed.emit(f"FFmpeg could not be started:\n{exc}")
+            return False
+
+        if self._cancelled:
+            return False
+        if proc.returncode != 0:
+            detail = self._format_stderr(stderr) or f"Exit code {proc.returncode}"
+            if "matches no streams" in detail or "does not contain any stream" in detail:
+                self.failed.emit(
+                    "This media file does not contain an audio track, "
+                    "so there is nothing to transcribe."
+                )
+                return
+            self.failed.emit(f"FFmpeg failed to extract audio:\n\n{detail}")
+            return False
+        if not os.path.isfile(wav_path) or os.path.getsize(wav_path) == 0:
+            self.failed.emit(
+                "FFmpeg produced an empty audio file.\n\n"
+                "Does this media file contain an audio track?"
+            )
+            return False
+        return True
+
+    def _transcribe(self, wav_path: str, out_prefix: str):
+        self.progress.emit(5, "Loading Whisper model...")
+        cmd = [
+            self.binary,
+            "-m", self.model,
+            "-f", wav_path,
+            "-osrt",
+            "-of", out_prefix,
+            "-l", self.language or "auto",
+            "-t", str(self.threads),
+            "--print-progress",
+        ]
+        if not self.use_gpu:
+            cmd.append("-ng")
+        if self.translate:
+            cmd.append("-tr")
+        if self.max_len > 0:
+            cmd.extend(["-ml", str(self.max_len)])
+            if self.split_on_word:
+                cmd.append("-sow")
+        if self.vad_model:
+            cmd.extend(["--vad", "-vm", self.vad_model])
+
+        tail: list[str] = []
+        error_lines: list[str] = []
+        detected_lang = ""
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._proc = proc
+        except FileNotFoundError:
+            if not self._cancelled:
+                self.failed.emit(f"whisper.cpp binary not found:\n{self.binary}")
+            return
+        except OSError as exc:
+            if not self._cancelled:
+                self.failed.emit(f"Could not start whisper.cpp:\n{exc}")
+            return
+
+        try:
+            stderr_pipe = proc.stderr
+            assert stderr_pipe is not None
+            for raw in iter(stderr_pipe.readline, b""):
+                if self._cancelled:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                tail.append(line[:500])
+                if len(tail) > 30:
+                    tail.pop(0)
+                if (
+                    re.match(r"^(error|fatal)\b", line, re.IGNORECASE)
+                    or "failed to" in line.lower()
+                ):
+                    error_lines.append(line[:500])
+                    if len(error_lines) > 20:
+                        error_lines.pop(0)
+
+                match = re.search(r"progress\s*=\s*(\d+)\s*%", line)
+                if match:
+                    whisper_pct = max(0, min(100, int(match.group(1))))
+                    percent = min(99, 5 + int(round(whisper_pct * 0.95)))
+                    self.progress.emit(percent, f"Transcribing... {whisper_pct}%")
+
+                match = re.search(r"auto-detected language:\s*([A-Za-z]{2,3})", line)
+                if match:
+                    detected_lang = match.group(1).lower()
+        finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+        if self._cancelled:
+            self._terminate_proc(proc)
+            self._proc = None
+            self.cancelled.emit()
+            return
+
+        returncode = proc.wait()
+        self._proc = None
+        if returncode != 0:
+            detail = self._summarize_output(tail, error_lines) or f"Exit code {returncode}"
+            self.failed.emit(
+                f"whisper.cpp failed (exit code {returncode}).\n\n{detail}"
+            )
+            return
+
+        srt_path = out_prefix + ".srt"
+        if not os.path.isfile(srt_path):
+            detail = self._summarize_output(tail, error_lines)
+            self.failed.emit(
+                "whisper.cpp finished but did not produce an SRT file."
+                + (f"\n\n{detail}" if detail else "")
+            )
+            return
+
+        try:
+            with open(srt_path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                subtitles = normalize_generated_subtitles(parse_srt(handle.read()))
+        except OSError as exc:
+            self.failed.emit(f"Could not read the generated SRT file:\n{exc}")
+            return
+
+        if not subtitles:
+            self.failed.emit(
+                "Whisper did not detect any speech in this audio.\n\n"
+                "Try a larger model, disable 'Translate to English', or check the audio track."
+            )
+            return
+
+        self.progress.emit(100, "Transcription complete.")
+        self.finished_ok.emit(subtitles, detected_lang)
+
+
+class WhisperGenerateDialog(QDialog):
+    def __init__(self, source_lang: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Generate Subtitles with Whisper")
+        self.resize(660, 440)
+
+        self._settings = _app_settings()
+        self._download_worker: WhisperModelDownloadWorker | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        # Binary
+        self.binary_edit = QLineEdit()
+        self.binary_edit.setPlaceholderText("Path to whisper-cli / whisper-cpp")
+        self.binary_browse_btn = QPushButton("Browse...")
+        self.binary_browse_btn.clicked.connect(self._browse_binary)
+        binary_row = QWidget()
+        binary_layout = QHBoxLayout(binary_row)
+        binary_layout.setContentsMargins(0, 0, 0, 0)
+        binary_layout.addWidget(self.binary_edit, 1)
+        binary_layout.addWidget(self.binary_browse_btn)
+        self.binary_status = QLabel("")
+        self.binary_status.setWordWrap(True)
+        self.binary_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        self.binary_edit.editingFinished.connect(self._update_binary_status)
+        form.addRow("whisper.cpp Binary:", binary_row)
+        form.addRow("", self.binary_status)
+
+        # Model
+        self.model_combo = QComboBox()
+        self.model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.model_browse_btn = QPushButton("Browse...")
+        self.model_browse_btn.clicked.connect(self._browse_model)
+        self.model_download_btn = QPushButton("Download Model...")
+        self.model_download_btn.clicked.connect(self._download_model)
+        model_row = QWidget()
+        model_layout = QHBoxLayout(model_row)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.addWidget(self.model_combo, 1)
+        model_layout.addWidget(self.model_browse_btn)
+        model_layout.addWidget(self.model_download_btn)
+        self.model_status = QLabel("")
+        self.model_status.setWordWrap(True)
+        self.model_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        form.addRow("Model:", model_row)
+        form.addRow("", self.model_status)
+
+        # Language
+        self.lang_combo = QComboBox()
+        self.lang_combo.setEditable(True)
+        self.lang_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.lang_combo.addItem("Auto-detect", "auto")
+        for code, label in COMMON_LANGUAGES:
+            if code:
+                self.lang_combo.addItem(label, code)
+        form.addRow("Spoken Language:", self.lang_combo)
+
+        # Threads / GPU
+        cpu_count = os.cpu_count() or 4
+        default_threads = min(8, cpu_count)
+        self.threads_spin = QSpinBox()
+        self.threads_spin.setRange(1, max(2, cpu_count * 2))
+        self.threads_spin.setValue(default_threads)
+        form.addRow("Threads:", self.threads_spin)
+
+        self.gpu_check = QCheckBox("Use GPU acceleration (if the build supports it)")
+        self.gpu_check.setChecked(True)
+        form.addRow("", self.gpu_check)
+
+        self.translate_check = QCheckBox("Translate to English")
+        form.addRow("", self.translate_check)
+
+        # Line splitting
+        self.max_len_spin = QSpinBox()
+        self.max_len_spin.setRange(0, 200)
+        self.max_len_spin.setSpecialValueText("Model default")
+        self.max_len_spin.setSuffix(" chars")
+        self.max_len_spin.valueChanged.connect(
+            lambda value: self.split_word_check.setEnabled(value > 0)
+        )
+        form.addRow("Max Segment Length:", self.max_len_spin)
+
+        self.split_word_check = QCheckBox("Split long segments on word boundaries")
+        self.split_word_check.setEnabled(False)
+        form.addRow("", self.split_word_check)
+
+        # VAD
+        self.vad_check = QCheckBox("Enable Voice Activity Detection (requires a VAD model)")
+        self.vad_check.toggled.connect(self._on_vad_toggled)
+        form.addRow("", self.vad_check)
+
+        self.vad_edit = QLineEdit()
+        self.vad_edit.setPlaceholderText("Path to ggml-silero VAD model (optional)")
+        self.vad_edit.setEnabled(False)
+        self.vad_browse_btn = QPushButton("Browse...")
+        self.vad_browse_btn.setEnabled(False)
+        self.vad_browse_btn.clicked.connect(self._browse_vad_model)
+        vad_row = QWidget()
+        vad_layout = QHBoxLayout(vad_row)
+        vad_layout.setContentsMargins(0, 0, 0, 0)
+        vad_layout.addWidget(self.vad_edit, 1)
+        vad_layout.addWidget(self.vad_browse_btn)
+        form.addRow("VAD Model:", vad_row)
+
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "Tip: 'Large v3 Turbo' offers the best speed/accuracy balance for most videos."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._load_settings(source_lang)
+
+    # --- Settings ---
+
+    def _setting_int(self, key: str, default: int) -> int:
+        try:
+            return int(self._settings.value(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _setting_bool(self, key: str, default: bool) -> bool:
+        value = self._settings.value(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
+    def _load_settings(self, source_lang: str):
+        saved_binary = str(self._settings.value("whisper/binary", "") or "").strip()
+        self.binary_edit.setText(saved_binary or find_whisper_binary())
+
+        saved_model = str(self._settings.value("whisper/model", "") or "").strip()
+        self._refresh_models(saved_model)
+
+        saved_lang = str(self._settings.value("whisper/language", "") or "").strip()
+        target_lang = saved_lang or source_lang.strip() or "auto"
+        idx = self.lang_combo.findData(target_lang)
+        if idx >= 0:
+            self.lang_combo.setCurrentIndex(idx)
+        else:
+            self.lang_combo.setCurrentText(target_lang)
+
+        self.threads_spin.setValue(
+            self._setting_int("whisper/threads", self.threads_spin.value())
+        )
+        self.gpu_check.setChecked(self._setting_bool("whisper/use_gpu", True))
+        self.translate_check.setChecked(self._setting_bool("whisper/translate", False))
+        self.max_len_spin.setValue(self._setting_int("whisper/max_len", 0))
+        self.split_word_check.setChecked(
+            self._setting_bool("whisper/split_on_word", False)
+        )
+        self.split_word_check.setEnabled(self.max_len_spin.value() > 0)
+
+        self.vad_edit.setText(str(self._settings.value("whisper/vad_model", "") or ""))
+        self.vad_check.setChecked(self._setting_bool("whisper/vad_enabled", False))
+        self._on_vad_toggled(self.vad_check.isChecked())
+
+        self._update_binary_status()
+        self._update_model_status()
+
+    def _save_settings(self, config: dict):
+        settings = self._settings
+        settings.setValue("whisper/binary", config["binary"])
+        settings.setValue("whisper/model", config["model"])
+        settings.setValue("whisper/language", config["language"])
+        settings.setValue("whisper/threads", config["threads"])
+        settings.setValue("whisper/use_gpu", config["use_gpu"])
+        settings.setValue("whisper/translate", config["translate"])
+        settings.setValue("whisper/max_len", config["max_len"])
+        settings.setValue("whisper/split_on_word", config["split_on_word"])
+        settings.setValue("whisper/vad_model", self.vad_edit.text().strip())
+        settings.setValue("whisper/vad_enabled", self.vad_check.isChecked())
+        settings.sync()
+
+    # --- Widget helpers ---
+
+    def _browse_binary(self):
+        start_dir = os.path.dirname(self.binary_edit.text().strip()) or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select whisper.cpp Binary", start_dir, "All Files (*)"
+        )
+        if path:
+            self.binary_edit.setText(path)
+            self._update_binary_status()
+
+    def _browse_model(self):
+        current = self.current_model_path()
+        start_dir = os.path.dirname(current) if current else _whisper_models_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Whisper Model",
+            start_dir,
+            "Whisper Models (ggml-*.bin *.bin);;All Files (*)"
+        )
+        if path:
+            self._refresh_models(path)
+
+    def _browse_vad_model(self):
+        start_dir = os.path.dirname(self.vad_edit.text().strip()) or _whisper_models_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select VAD Model",
+            start_dir,
+            "Whisper Models (ggml-*.bin *.bin);;All Files (*)"
+        )
+        if path:
+            self.vad_edit.setText(path)
+
+    def _on_vad_toggled(self, checked: bool):
+        self.vad_edit.setEnabled(checked)
+        self.vad_browse_btn.setEnabled(checked)
+
+    def _update_binary_status(self):
+        binary = self.binary_edit.text().strip()
+        muted = get_theme_colors()["muted_text"]
+        if not binary:
+            self.binary_status.setText(
+                "Not found. Install whisper.cpp (e.g. 'sudo apt install whisper.cpp') or browse to the binary."
+            )
+        elif not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+            self.binary_status.setText("Binary not found or not executable.")
+        else:
+            version = whisper_binary_version(binary)
+            self.binary_status.setText(f"Found: {version}" if version else "Binary found.")
+        self.binary_status.setStyleSheet(f"color: {muted}; font-size: 12px;")
+
+    def _refresh_models(self, select_path: str = ""):
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        models = find_whisper_models()
+        if select_path:
+            select_path = os.path.abspath(os.path.expanduser(select_path))
+            if select_path not in models and os.path.isfile(select_path):
+                models.insert(0, select_path)
+
+        if models:
+            for path in models:
+                self.model_combo.addItem(whisper_model_display_name(path), path)
+            index = self.model_combo.findData(select_path) if select_path else -1
+            if index < 0:
+                saved = str(self._settings.value("whisper/model", "") or "").strip()
+                index = self.model_combo.findData(saved)
+            self.model_combo.setCurrentIndex(index if index >= 0 else 0)
+        else:
+            self.model_combo.addItem("No models found — click Download Model...", "")
+
+        self.model_combo.blockSignals(False)
+        self._update_model_status()
+
+    def _update_model_status(self):
+        path = self.current_model_path()
+        muted = get_theme_colors()["muted_text"]
+        if path and os.path.isfile(path):
+            size_mb = os.path.getsize(path) / (1024 * 1024)
+            self.model_status.setText(f"{path}  ({size_mb:.0f} MB)")
+        else:
+            self.model_status.setText("No model selected. Download one or browse to a ggml model file.")
+        self.model_status.setStyleSheet(f"color: {muted}; font-size: 12px;")
+
+    def current_model_path(self) -> str:
+        data = self.model_combo.currentData()
+        return str(data).strip() if data else ""
+
+    def _current_language(self) -> str:
+        text = self.lang_combo.currentText().strip()
+        data = self.lang_combo.currentData()
+        if not text or text.lower() in ("auto-detect", "auto"):
+            return "auto"
+        if data:
+            return str(data).strip().lower()
+        return text.lower()
+
+    # --- Model downloader ---
+
+    @staticmethod
+    def _human_size(num_bytes: int) -> str:
+        if num_bytes >= 1_000_000_000:
+            return f"{num_bytes / 1_000_000_000:.1f} GB"
+        return f"{num_bytes / 1_000_000:.0f} MB"
+
+    def _download_model(self):
+        if self._download_worker is not None and self._download_worker.isRunning():
+            QMessageBox.information(
+                self, "Download in Progress", "A model download is already running."
+            )
+            return
+
+        labels = [
+            f"{label}  —  ggml-{slug}.bin"
+            for slug, label, _size in WHISPER_MODEL_CHOICES
+        ]
+        default_index = next(
+            (i for i, (slug, _l, _s) in enumerate(WHISPER_MODEL_CHOICES)
+             if slug == "large-v3-turbo"),
+            0
+        )
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Download Whisper Model",
+            "Select a model to download:",
+            labels,
+            default_index,
+            False
+        )
+        if not ok or not choice:
+            return
+
+        model_index = labels.index(choice)
+        slug, label, approx_size = WHISPER_MODEL_CHOICES[model_index]
+        target_dir = _whisper_models_dir()
+        dest_path = os.path.join(target_dir, f"ggml-{slug}.bin")
+
+        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 1_000_000:
+            self._refresh_models(dest_path)
+            QMessageBox.information(
+                self,
+                "Model Already Downloaded",
+                f"{label} is already available at:\n{dest_path}"
+            )
+            return
+
+        confirm = QMessageBox.question(
+            self,
+            "Download Whisper Model",
+            f"Download {label}?\n\n"
+            f"Approximate download size: {self._human_size(approx_size)}\n"
+            f"Destination: {dest_path}\n\n"
+            "The download runs in the background and can be cancelled.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Download Failed", f"Could not create the model folder:\n{exc}"
+            )
+            return
+
+        file_name = os.path.basename(dest_path)
+        progress = QProgressDialog(
+            f"Downloading {file_name}...", "Cancel", 0, 100, self
+        )
+        progress.setWindowTitle("Download Whisper Model")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+
+        worker = WhisperModelDownloadWorker(slug, target_dir, parent=self)
+        self._download_worker = worker
+
+        def close_progress():
+            progress.close()
+            self._download_worker = None
+
+        def on_progress(percent: int, downloaded: int, total: int):
+            if percent >= 0:
+                progress.setValue(percent)
+            downloaded_txt = self._human_size(downloaded)
+            if total > 0:
+                progress.setLabelText(
+                    f"Downloading {file_name} — {downloaded_txt} of {self._human_size(total)}"
+                )
+            else:
+                progress.setLabelText(f"Downloading {file_name} — {downloaded_txt}")
+
+        def on_finished(path: str):
+            close_progress()
+            self._refresh_models(path)
+            QMessageBox.information(
+                self, "Download Complete", f"Model downloaded to:\n{path}"
+            )
+
+        def on_failed(message: str):
+            close_progress()
+            QMessageBox.warning(self, "Download Failed", message)
+
+        def on_cancelled():
+            close_progress()
+            QMessageBox.information(
+                self, "Download Cancelled", "The model download was cancelled."
+            )
+
+        progress.canceled.connect(worker.cancel)
+        worker.progress.connect(on_progress)
+        worker.download_finished.connect(on_finished)
+        worker.download_failed.connect(on_failed)
+        worker.download_cancelled.connect(on_cancelled)
+        worker.start()
+
+    # --- Validation / result ---
+
+    def reject(self):
+        worker = self._download_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(5000)
+            self._download_worker = None
+        super().reject()
+
+    def accept(self):
+        binary = self.binary_edit.text().strip()
+        if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+            QMessageBox.warning(
+                self,
+                "Whisper Binary Missing",
+                "Select a valid, executable whisper.cpp binary (whisper-cli).\n\n"
+                "Install whisper.cpp or use Browse to locate the binary."
+            )
+            return
+
+        model = self.current_model_path()
+        if not model or not os.path.isfile(model):
+            QMessageBox.warning(
+                self,
+                "Whisper Model Missing",
+                "Select a Whisper model file (ggml-*.bin).\n\n"
+                "Use 'Download Model...' to fetch one automatically."
+            )
+            return
+
+        if self.vad_check.isChecked():
+            vad_path = self.vad_edit.text().strip()
+            if not vad_path or not os.path.isfile(vad_path):
+                QMessageBox.warning(
+                    self,
+                    "VAD Model Missing",
+                    "Voice Activity Detection is enabled but no valid VAD model was selected."
+                )
+                return
+
+        self._save_settings(self.get_config())
+        super().accept()
+
+    def get_config(self) -> dict:
+        vad_enabled = self.vad_check.isChecked()
+        return {
+            "binary": self.binary_edit.text().strip(),
+            "model": self.current_model_path(),
+            "language": self._current_language(),
+            "threads": self.threads_spin.value(),
+            "use_gpu": self.gpu_check.isChecked(),
+            "translate": self.translate_check.isChecked(),
+            "max_len": self.max_len_spin.value(),
+            "split_on_word": self.split_word_check.isChecked(),
+            "vad_model": self.vad_edit.text().strip() if vad_enabled else "",
+        }
+
+
 # --- Multi-Resolution Waveform Extraction, Streaming & Disk Peak Cache ---
 
 WAVEFORM_CACHE_VERSION = 1
@@ -1813,6 +2804,7 @@ class SubtitleEditor(QMainWindow):
         self._drag_start_snapshot: list[dict] | None = None
         self._column_actions: list[QAction] = []
         self._export_worker: AudioExportWorker | None = None
+        self._whisper_worker: WhisperWorker | None = None
 
         self._init_player()
         self.setWindowTitle(f"Subtitle Editor (PyQt6 + PyQtGraph + FFmpeg + {self._player_backend_name})")
@@ -1987,6 +2979,12 @@ class SubtitleEditor(QMainWindow):
         act_merge_short = QAction("Merge short lines...", self)
         act_merge_short.triggered.connect(self.open_merge_short_lines_dialog)
 
+        act_whisper = QAction("Generate Subtitles (Whisper)...", self)
+        act_whisper.setShortcut(QKeySequence("Ctrl+G"))
+        act_whisper.triggered.connect(self.generate_subtitles_with_whisper)
+
+        tools_menu.addAction(act_whisper)
+        tools_menu.addSeparator()
         tools_menu.addAction(act_merge_short)
 
     def _update_language_menu_label(self):
@@ -2574,6 +3572,9 @@ class SubtitleEditor(QMainWindow):
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.cancel()
             self._export_worker.wait(2000)
+        if self._whisper_worker is not None and self._whisper_worker.isRunning():
+            self._whisper_worker.cancel()
+            self._whisper_worker.wait(3000)
         if hasattr(self.player, "shutdown"):
             self.player.shutdown()
         super().closeEvent(event)
@@ -3202,6 +4203,155 @@ class SubtitleEditor(QMainWindow):
 
         self._update_find_counter()
         self._on_position_changed(self.player.position())
+
+    def generate_subtitles_with_whisper(self):
+        if self._whisper_worker is not None and self._whisper_worker.isRunning():
+            QMessageBox.information(
+                self, "Whisper Running", "A transcription is already in progress."
+            )
+            return
+
+        media_path = self.media_path
+        if not media_path or not os.path.isfile(media_path):
+            file_filter = (
+                "Media Files (*.mp4 *.mkv *.mov *.avi *.webm *.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus);;"
+                "Video Files (*.mp4 *.mkv *.mov *.avi *.webm);;"
+                "Audio Files (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus)"
+            )
+            media_path, _ = QFileDialog.getOpenFileName(
+                self, "Select Media for Transcription", "", file_filter
+            )
+            if not media_path:
+                return
+            self._load_media_from_path(media_path)
+
+        if not shutil.which("ffmpeg"):
+            QMessageBox.warning(
+                self,
+                "FFmpeg Missing",
+                "FFmpeg is required to extract audio for Whisper and was not found in PATH."
+            )
+            return
+
+        dlg = WhisperGenerateDialog(source_lang=self.source_lang or "", parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        config = dlg.get_config()
+
+        progress = QProgressDialog("Preparing transcription...", "Cancel", 0, 100, self)
+        progress.setWindowTitle("Generate Subtitles (Whisper)")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+
+        worker = WhisperWorker(
+            media_path=media_path,
+            binary=config["binary"],
+            model=config["model"],
+            language=config["language"],
+            threads=config["threads"],
+            use_gpu=config["use_gpu"],
+            translate=config["translate"],
+            max_len=config["max_len"],
+            split_on_word=config["split_on_word"],
+            vad_model=config["vad_model"],
+            parent=self,
+        )
+        self._whisper_worker = worker
+
+        def close_progress():
+            progress.close()
+            self._whisper_worker = None
+
+        def on_progress(percent: int, stage: str):
+            progress.setValue(max(0, min(100, percent)))
+            progress.setLabelText(stage)
+
+        def on_finished(subtitles: list, detected_lang: str):
+            close_progress()
+            self._apply_generated_subtitles(subtitles, config, detected_lang, "Whisper")
+
+        def on_failed(message: str):
+            close_progress()
+            QMessageBox.warning(self, "Transcription Failed", message)
+
+        def on_cancelled():
+            close_progress()
+
+        progress.canceled.connect(worker.cancel)
+        worker.progress.connect(on_progress)
+        worker.finished_ok.connect(on_finished)
+        worker.failed.connect(on_failed)
+        worker.cancelled.connect(on_cancelled)
+        worker.start()
+
+    def _apply_generated_subtitles(
+        self,
+        generated: list[dict],
+        config: dict,
+        detected_lang: str,
+        source_label: str = "Transcription"
+    ):
+        if not generated:
+            QMessageBox.warning(
+                self,
+                "No Subtitles Generated",
+                f"{source_label} did not produce any subtitle lines."
+            )
+            return
+
+        mode = "replace"
+        if self.subtitles:
+            box = QMessageBox(self)
+            box.setWindowTitle("Apply Generated Subtitles")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(f"{source_label} generated {len(generated)} subtitle line(s).")
+            box.setInformativeText(
+                "Replace the current subtitles or append the generated lines?"
+            )
+            replace_btn = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+            append_btn = box.addButton("Append", QMessageBox.ButtonRole.ActionRole)
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(replace_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is None or clicked is cancel_btn:
+                return
+            if clicked is append_btn:
+                mode = "append"
+
+        if mode == "replace":
+            new_subtitles = generated
+        else:
+            new_subtitles = sorted(
+                copy.deepcopy(self.subtitles) + generated,
+                key=lambda sub: sub["start"]
+            )
+
+        self._push_undo_snapshot()
+        self.subtitles = new_subtitles
+        if mode == "replace":
+            self.translation_lang = ""
+        if config.get("translate"):
+            self.source_lang = "en"
+        elif detected_lang:
+            self.source_lang = detected_lang
+        elif config.get("language") and config["language"] != "auto":
+            self.source_lang = config["language"]
+
+        self._update_language_menu_label()
+        self._rebuild_table_and_regions()
+        self._update_find_counter()
+
+        language_note = f" Detected language: {detected_lang}." if detected_lang else ""
+        action = "Replaced the subtitles with" if mode == "replace" else "Appended"
+        QMessageBox.information(
+            self,
+            "Transcription Complete",
+            f"{action} {len(generated)} generated line(s).{language_note}"
+        )
 
     def save_srt(self):
         has_translation = any(s.get("translation", "").strip() for s in self.subtitles)
