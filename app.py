@@ -1423,6 +1423,371 @@ class OffsetSubtitlesDialog(QDialog):
         return result
 
 
+class ExtendSubtitlesDialog(QDialog):
+    PREVIEW_LIMIT = 200
+    MIN_DURATION = 0.05
+
+    def __init__(
+        self,
+        subtitles: list[dict],
+        selected_indices: list[int],
+        media_duration: float = 0.0,
+        parent=None
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Extend Subtitle Durations")
+        self.resize(920, 560)
+
+        self._subtitles = subtitles
+        self._selected_indices = sorted({
+            idx for idx in selected_indices if 0 <= idx < len(subtitles)
+        })
+        self._media_duration = max(0.0, float(media_duration or 0.0))
+
+        # Neighbor lookups over all subtitles, independent of the selected subset.
+        order = sorted(
+            range(len(subtitles)),
+            key=lambda i: (
+                float(subtitles[i]["start"]),
+                float(subtitles[i]["end"]),
+                i
+            )
+        )
+        self._prev_max_end: dict[int, float | None] = {}
+        running_end: float | None = None
+        for idx in order:
+            self._prev_max_end[idx] = running_end
+            end = float(subtitles[idx]["end"])
+            running_end = end if running_end is None else max(running_end, end)
+
+        self._next_min_start: dict[int, float | None] = {}
+        running_start: float | None = None
+        for idx in reversed(order):
+            self._next_min_start[idx] = running_start
+            start = float(subtitles[idx]["start"])
+            running_start = start if running_start is None else min(running_start, start)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.combo_method = QComboBox()
+        self.combo_method.addItem("Add fixed time", "fixed")
+        self.combo_method.addItem("Reach minimum duration", "minimum")
+        self.combo_method.addItem("Fill gap to next line", "fill")
+        form.addRow("Method:", self.combo_method)
+
+        self.lbl_placement = QLabel("Placement:")
+        self.combo_placement = QComboBox()
+        self.combo_placement.addItem("Both sides (symmetric)", "both")
+        self.combo_placement.addItem("End only", "end")
+        self.combo_placement.addItem("Start only", "start")
+        form.addRow(self.lbl_placement, self.combo_placement)
+
+        self.lbl_amount = QLabel("Amount:")
+        self.amount_row = QWidget()
+        amount_layout = QHBoxLayout(self.amount_row)
+        amount_layout.setContentsMargins(0, 0, 0, 0)
+        self.spin_amount = QDoubleSpinBox()
+        self.spin_amount.setRange(0.001, 3600.0)
+        self.spin_amount.setDecimals(3)
+        self.spin_amount.setSingleStep(0.1)
+        self.spin_amount.setSuffix(" s")
+        self.spin_amount.setValue(0.5)
+        self.spin_amount.setMinimumWidth(130)
+        amount_layout.addWidget(self.spin_amount)
+        for label, delta in (("+0.1 s", 0.1), ("+0.5 s", 0.5), ("+1 s", 1.0)):
+            btn = QPushButton(label)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.clicked.connect(lambda _checked=False, d=delta: self._nudge_amount(d))
+            amount_layout.addWidget(btn)
+        amount_layout.addStretch()
+        form.addRow(self.lbl_amount, self.amount_row)
+
+        self.lbl_minimum = QLabel("Minimum duration:")
+        self.minimum_row = QWidget()
+        minimum_layout = QHBoxLayout(self.minimum_row)
+        minimum_layout.setContentsMargins(0, 0, 0, 0)
+        self.spin_minimum = QDoubleSpinBox()
+        self.spin_minimum.setRange(self.MIN_DURATION, 3600.0)
+        self.spin_minimum.setDecimals(3)
+        self.spin_minimum.setSingleStep(0.1)
+        self.spin_minimum.setSuffix(" s")
+        self.spin_minimum.setValue(2.0)
+        self.spin_minimum.setMinimumWidth(130)
+        minimum_layout.addWidget(self.spin_minimum)
+        minimum_layout.addStretch()
+        form.addRow(self.lbl_minimum, self.minimum_row)
+
+        layout.addLayout(form)
+
+        limits_row = QHBoxLayout()
+        self.chk_overlap = QCheckBox("Avoid overlapping adjacent subtitles")
+        self.chk_overlap.setChecked(True)
+        self.chk_overlap.setToolTip(
+            "Cap the end at the next subtitle's start and the start at the previous line's end."
+        )
+        limits_row.addWidget(self.chk_overlap)
+
+        self.chk_media = QCheckBox("Stop at media end")
+        if self._media_duration > 0.0:
+            self.chk_media.setChecked(True)
+            self.chk_media.setToolTip(
+                f"Media duration: {format_display_time(self._media_duration)}"
+            )
+        else:
+            self.chk_media.setChecked(False)
+            self.chk_media.setEnabled(False)
+            self.chk_media.setToolTip("Open a video or audio file to enable this limit.")
+        limits_row.addWidget(self.chk_media)
+        limits_row.addStretch()
+        layout.addLayout(limits_row)
+
+        self.chk_selected = QCheckBox(
+            f"Apply only to selected rows ({len(self._selected_indices)})"
+        )
+        self.chk_selected.setEnabled(bool(self._selected_indices))
+        self.chk_selected.setChecked(
+            0 < len(self._selected_indices) < len(subtitles)
+        )
+        layout.addWidget(self.chk_selected)
+
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet("font-weight: bold; color: #4caf50;")
+        layout.addWidget(self.lbl_summary)
+
+        self.preview_table = QTableWidget(0, 5)
+        self.preview_table.setHorizontalHeaderLabels(
+            ["Line", "Before (start → end)", "After (start → end)", "Change", "Subtitle Text"]
+        )
+        for col in (0, 1, 2, 3):
+            self.preview_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        self.preview_table.horizontalHeader().setSectionResizeMode(
+            4, QHeaderView.ResizeMode.Stretch
+        )
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.preview_table.setWordWrap(True)
+        apply_table_theme(self.preview_table)
+        layout.addWidget(self.preview_table, stretch=1)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Apply Extension")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self.combo_method.currentIndexChanged.connect(self._on_method_changed)
+        self.combo_placement.currentIndexChanged.connect(self._update_preview)
+        self.spin_amount.valueChanged.connect(self._update_preview)
+        self.spin_minimum.valueChanged.connect(self._update_preview)
+        self.chk_overlap.toggled.connect(self._update_preview)
+        self.chk_media.toggled.connect(self._update_preview)
+        self.chk_selected.toggled.connect(self._update_preview)
+
+        self._on_method_changed()
+
+    def _nudge_amount(self, delta: float):
+        self.spin_amount.setValue(self.spin_amount.value() + delta)
+
+    @staticmethod
+    def _set_row_visible(label: QLabel, field: QWidget, visible: bool):
+        label.setVisible(visible)
+        field.setVisible(visible)
+
+    def _on_method_changed(self, *_args):
+        method = str(self.combo_method.currentData())
+        is_fill = method == "fill"
+        self._set_row_visible(self.lbl_placement, self.combo_placement, not is_fill)
+        self._set_row_visible(self.lbl_amount, self.amount_row, method == "fixed")
+        self._set_row_visible(self.lbl_minimum, self.minimum_row, method == "minimum")
+        self.chk_overlap.setVisible(not is_fill)
+        self._update_preview()
+
+    def _target_indices(self) -> list[int]:
+        use_selected = self.chk_selected.isChecked() and bool(self._selected_indices)
+        return self._selected_indices if use_selected else list(range(len(self._subtitles)))
+
+    def _compute_changes(self) -> dict[int, tuple[float, float, bool]]:
+        method = str(self.combo_method.currentData())
+        placement = str(self.combo_placement.currentData())
+        amount = self.spin_amount.value()
+        min_duration = self.spin_minimum.value()
+        cap_overlap = self.chk_overlap.isChecked()
+        cap_media = self.chk_media.isChecked() and self._media_duration > 0.0
+
+        changes: dict[int, tuple[float, float, bool]] = {}
+        for idx in self._target_indices():
+            sub = self._subtitles[idx]
+            start = float(sub["start"])
+            end = float(sub["end"])
+            duration = max(0.0, end - start)
+            capped = False
+
+            if method == "fill":
+                target_end = self._next_min_start.get(idx)
+                if target_end is None:
+                    if not cap_media:
+                        continue
+                    target_end = self._media_duration
+                if cap_media and target_end > self._media_duration:
+                    target_end = self._media_duration
+                    capped = True
+                if target_end <= end + 1e-9:
+                    continue
+                new_start, new_end = start, target_end
+            else:
+                if method == "minimum":
+                    if duration >= min_duration - 1e-9:
+                        continue
+                    added = min_duration - duration
+                else:
+                    added = amount
+                if added <= 1e-9:
+                    continue
+
+                if placement == "end":
+                    new_start, new_end = start, end + added
+                elif placement == "start":
+                    new_start, new_end = start - added, end
+                else:
+                    new_start, new_end = start - added / 2.0, end + added / 2.0
+
+                if cap_overlap:
+                    prev_end = self._prev_max_end.get(idx)
+                    if prev_end is not None and new_start < prev_end:
+                        new_start = prev_end
+                        capped = True
+                    next_start = self._next_min_start.get(idx)
+                    if next_start is not None and new_end > next_start:
+                        new_end = next_start
+                        capped = True
+
+                if new_start < 0.0:
+                    new_start = 0.0
+                    capped = True
+
+                if cap_media and new_end > self._media_duration:
+                    new_end = self._media_duration
+                    capped = True
+
+                # An extension should never shorten or move a line inward.
+                new_start = min(new_start, start)
+                new_end = max(new_end, end)
+
+            if new_end - new_start < self.MIN_DURATION:
+                continue
+
+            rounded_start = round(new_start, 3)
+            rounded_end = round(new_end, 3)
+            if (
+                abs(rounded_start - start) <= 1e-9
+                and abs(rounded_end - end) <= 1e-9
+            ):
+                continue
+            changes[idx] = (rounded_start, rounded_end, capped)
+
+        return changes
+
+    def _update_preview(self, *_args):
+        changes = self._compute_changes()
+        targets = self._target_indices()
+
+        ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_button.setEnabled(bool(changes))
+
+        shown = list(changes.items())[:self.PREVIEW_LIMIT]
+        colors = get_theme_colors()
+        self.preview_table.setUpdatesEnabled(False)
+        self.preview_table.setRowCount(len(shown))
+        total_added = 0.0
+        capped_count = 0
+
+        for row, (idx, (new_start, new_end, capped)) in enumerate(shown):
+            sub = self._subtitles[idx]
+            start = float(sub["start"])
+            end = float(sub["end"])
+            old_duration = max(0.0, end - start)
+            new_duration = max(0.0, new_end - new_start)
+            added = new_duration - old_duration
+            total_added += added
+            if capped:
+                capped_count += 1
+
+            items = [
+                QTableWidgetItem(str(idx + 1)),
+                QTableWidgetItem(f"{format_srt_time(start)} → {format_srt_time(end)}"),
+                QTableWidgetItem(f"{format_srt_time(new_start)} → {format_srt_time(new_end)}"),
+                QTableWidgetItem(f"+{added:.3f} s"),
+                QTableWidgetItem(sub.get("text", "")),
+            ]
+            items[0].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            items[3].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if capped:
+                for item in items:
+                    item.setBackground(colors["active_bg"])
+                    item.setForeground(colors["active_fg"])
+            for col, item in enumerate(items):
+                self.preview_table.setItem(row, col, item)
+
+        for idx, (_new_start, _new_end, capped) in list(changes.items())[self.PREVIEW_LIMIT:]:
+            sub = self._subtitles[idx]
+            total_added += (
+                (_new_end - _new_start)
+                - max(0.0, float(sub["end"]) - float(sub["start"]))
+            )
+            if capped:
+                capped_count += 1
+
+        self.preview_table.setUpdatesEnabled(True)
+        if self.preview_table.rowCount():
+            self.preview_table.resizeRowsToContents()
+
+        if not changes:
+            if targets:
+                self.lbl_summary.setText("No lines will change with these settings.")
+            else:
+                self.lbl_summary.setText("No subtitle lines available.")
+            return
+
+        summary = (
+            f"{len(changes)} of {len(targets)} line(s) will be extended "
+            f"(total +{total_added:.3f} s)."
+        )
+        if capped_count:
+            summary += f" {capped_count} line(s) capped by neighbors or the media end."
+        unchanged = len(targets) - len(changes)
+        if unchanged > 0:
+            summary += f" {unchanged} line(s) unchanged."
+        if len(changes) > self.PREVIEW_LIMIT:
+            summary += f" Showing first {self.PREVIEW_LIMIT} lines."
+        self.lbl_summary.setText(summary)
+
+    def get_result(self) -> list[dict]:
+        changes = self._compute_changes()
+        result = copy.deepcopy(self._subtitles)
+        if not changes:
+            return result
+
+        start_moved = False
+        for idx, (new_start, new_end, _capped) in changes.items():
+            if abs(new_start - float(self._subtitles[idx]["start"])) > 1e-9:
+                start_moved = True
+            result[idx]["start"] = new_start
+            result[idx]["end"] = new_end
+
+        if start_moved:
+            result.sort(key=lambda item: item["start"])
+        return result
+
+
 # --- Whisper.cpp Workers & Dialog ---
 
 class WhisperModelDownloadWorker(QThread):
@@ -3163,9 +3528,14 @@ class SubtitleEditor(QMainWindow):
         act_offset.setShortcut(QKeySequence("Ctrl+T"))
         act_offset.triggered.connect(self.open_offset_subtitles_dialog)
 
+        act_extend = QAction("Extend Subtitle Durations...", self)
+        act_extend.setShortcut(QKeySequence("Ctrl+E"))
+        act_extend.triggered.connect(self.open_extend_subtitles_dialog)
+
         tools_menu.addAction(act_whisper)
         tools_menu.addSeparator()
         tools_menu.addAction(act_offset)
+        tools_menu.addAction(act_extend)
         tools_menu.addAction(act_merge_short)
 
     def _update_language_menu_label(self):
@@ -3499,6 +3869,31 @@ class SubtitleEditor(QMainWindow):
             index.row() for index in self.table.selectionModel().selectedRows()
         })
         dlg = OffsetSubtitlesDialog(self.subtitles, selected_rows, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        result = dlg.get_result()
+        if result != self.subtitles:
+            self._push_undo_snapshot()
+            self.subtitles = result
+            self._rebuild_table_and_regions()
+            self._update_find_counter()
+
+    def open_extend_subtitles_dialog(self):
+        if not self.subtitles:
+            QMessageBox.information(
+                self, "Extend Subtitle Durations",
+                "Load or create subtitle lines first."
+            )
+            return
+
+        selected_rows = sorted({
+            index.row() for index in self.table.selectionModel().selectedRows()
+        })
+        media_duration = max(self._duration_sec, self._waveform_duration_sec)
+        dlg = ExtendSubtitlesDialog(
+            self.subtitles, selected_rows, media_duration, self
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
