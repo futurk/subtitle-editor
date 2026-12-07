@@ -1068,6 +1068,8 @@ class AudioExportWorker(QThread):
             return
 
         total_steps = len(items) * (2 if needs_trans else 1)
+        if mode == "concat":
+            total_steps += 1
         step = 0
         tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
 
@@ -1116,17 +1118,58 @@ class AudioExportWorker(QThread):
                     f"Exported {exported_count} audio clip(s) to:\n{self.target_path}"
                 )
             else:
+                segments: list[str] = []
+
+                if leading_silence_sec > 0:
+                    lead_path = os.path.join(tmp_dir, "leading_silence.wav")
+                    self._write_silence_wav(lead_path, leading_silence_sec)
+                    segments.append(lead_path)
+
+                for row_idx, item in enumerate(items, start=1):
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
+                    step += 1
+                    self.progress_updated.emit(
+                        step, total_steps,
+                        f"Rendering line {row_idx}/{len(items)}..."
+                    )
+                    segment_path = os.path.join(
+                        tmp_dir, f"line_{row_idx:05d}.wav"
+                    )
+                    self._render_single_line_file(
+                        item,
+                        sequence,
+                        0.0,
+                        seg_pause_sec,
+                        ["-c:a", "pcm_s16le"],
+                        segment_path
+                    )
+                    if not os.path.isfile(segment_path):
+                        continue
+                    segments.append(segment_path)
+
+                    if row_idx < len(items) and line_pause_sec > 0:
+                        pause_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}_pause.wav"
+                        )
+                        self._write_silence_wav(pause_path, line_pause_sec)
+                        segments.append(pause_path)
+
+                if self._cancelled:
+                    self.export_cancelled.emit()
+                    return
+                if not segments:
+                    self.export_failed.emit(
+                        "No audio segments were generated for concatenation."
+                    )
+                    return
+
                 self.progress_updated.emit(
                     total_steps, total_steps, "Concatenating all lines with FFmpeg..."
                 )
-                self._render_concatenated_file(
-                    items,
-                    sequence,
-                    leading_silence_sec,
-                    seg_pause_sec,
-                    line_pause_sec,
-                    codec_args,
-                    self.target_path
+                self._concat_wav_segments(
+                    segments, codec_args, self.target_path, tmp_dir
                 )
                 if self._cancelled:
                     self.export_cancelled.emit()
@@ -1210,89 +1253,38 @@ class AudioExportWorker(QThread):
         ]
         subprocess.run(cmd, check=True)
 
-    def _render_concatenated_file(
-        self,
-        items: list[dict],
-        sequence: list[str],
-        leading_silence_sec: float,
-        seg_pause_sec: float,
-        line_pause_sec: float,
+    @staticmethod
+    def _write_silence_wav(path: str, duration_sec: float):
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi",
+            "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{duration_sec:.3f}",
+            "-c:a", "pcm_s16le",
+            path,
+        ]
+        subprocess.run(cmd, check=True)
+
+    @staticmethod
+    def _concat_wav_segments(
+        segment_paths: list[str],
         codec_args: list[str],
-        out_file: str
+        out_file: str,
+        tmp_dir: str
     ):
-        inputs: list[str] = []
-        media_idx = -1
-        if "orig" in sequence:
-            media_idx = 0
-            inputs.extend(["-i", self.media_path])
-
-        tts_input_indices: dict[int, int] = {}
-        for row_idx, item in enumerate(items):
-            if "trans" in sequence and item["tts_wav"]:
-                tts_input_indices[row_idx] = len(inputs) // 2
-                inputs.extend(["-i", item["tts_wav"]])
-
-        filter_parts: list[str] = []
-        concat_labels: list[str] = []
-        uid = 0
-
-        if leading_silence_sec > 0:
-            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]")
-            concat_labels.append("[lead]")
-
-        for row_idx, item in enumerate(items):
-            if self._cancelled:
-                return
-
-            line_added = False
-            for token in sequence:
-                if token == "pause" and seg_pause_sec > 0:
-                    lbl = f"[s{uid}]"
-                    uid += 1
-                    filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_pause_sec:.3f}{lbl}")
-                    concat_labels.append(lbl)
-                    line_added = True
-                elif token == "orig" and media_idx >= 0 and item["has_orig"]:
-                    lbl = f"[o{uid}]"
-                    uid += 1
-                    filter_parts.append(
-                        f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
-                        f"aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{lbl}"
-                    )
-                    concat_labels.append(lbl)
-                    line_added = True
-                elif token == "trans" and row_idx in tts_input_indices:
-                    lbl = f"[t{uid}]"
-                    uid += 1
-                    in_idx = tts_input_indices[row_idx]
-                    filter_parts.append(f"[{in_idx}:a]asetpts=PTS-STARTPTS{lbl}")
-                    concat_labels.append(lbl)
-                    line_added = True
-
-            if line_added and row_idx < len(items) - 1 and line_pause_sec > 0:
-                lbl = f"[lp{uid}]"
-                uid += 1
-                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={line_pause_sec:.3f}{lbl}")
-                concat_labels.append(lbl)
-
-        if not concat_labels:
-            raise RuntimeError("No audio segments generated for concatenation.")
-
-        if len(concat_labels) == 1:
-            final_label = concat_labels[0]
-        else:
-            final_label = "[outa]"
-            filter_parts.append(
-                f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1{final_label}"
-            )
+        list_path = os.path.join(tmp_dir, "concat.txt")
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for segment in segment_paths:
+                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
+                handle.write(f"file '{safe_path}'\n")
 
         cmd = [
             "ffmpeg", "-y", "-v", "error",
-            *inputs,
-            "-filter_complex", ";".join(filter_parts),
-            "-map", final_label,
+            "-f", "concat",
+            "-safe", "0",
+            "-i", list_path,
             *codec_args,
-            out_file
+            out_file,
         ]
         subprocess.run(cmd, check=True)
 
