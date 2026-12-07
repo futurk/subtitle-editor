@@ -580,6 +580,7 @@ class OfflineTTSEngine:
         lang_code: str = "",
         voice_id: str = "",
         config: dict | None = None,
+        normalize: bool = True,
         progress_callback=None
     ) -> list[str]:
         """Synthesizes one WAV per text, loading the Piper model only once when possible."""
@@ -601,7 +602,7 @@ class OfflineTTSEngine:
                 out_path = os.path.join(out_dir, f"tts_{idx:05d}.wav")
                 cls.synthesize_to_wav(
                     text, out_path, lang_code=lang_code,
-                    voice_id=voice_id, config=config
+                    voice_id=voice_id, config=config, normalize=normalize
                 )
                 paths.append(out_path)
                 if progress_callback:
@@ -707,9 +708,14 @@ class OfflineTTSEngine:
         out_wav_path: str,
         lang_code: str = "",
         voice_id: str = "",
-        config: dict | None = None
+        config: dict | None = None,
+        normalize: bool = True
     ):
-        """Synthesizes `text` offline and writes a normalized 44.1kHz stereo PCM WAV file."""
+        """Synthesizes `text` offline and writes a WAV file.
+
+        When normalize is False, the engine-native WAV is written directly and the
+        caller is responsible for resampling/channel conversion.
+        """
         clean_text = re.sub(r"\s+", " ", text).strip()
         if not clean_text:
             raise ValueError("Empty text passed to TTS.")
@@ -789,7 +795,10 @@ class OfflineTTSEngine:
                 "-c:a", "pcm_s16le",
                 out_wav_path
             ]
-            subprocess.run(norm_cmd, check=True)
+            if normalize:
+                subprocess.run(norm_cmd, check=True)
+            else:
+                os.replace(raw_temp, out_wav_path)
         finally:
             if os.path.exists(raw_temp):
                 try:
@@ -1242,6 +1251,7 @@ class AudioExportWorker(QThread):
                             lang_code=tts_lang,
                             voice_id=tts_voice,
                             config=tts_config,
+                            normalize=False,
                             progress_callback=on_tts_progress
                         )
                         if len(wav_paths) != len(tts_items):
@@ -1276,7 +1286,8 @@ class AudioExportWorker(QThread):
                                     out_wav_path=wav_path,
                                     lang_code=tts_lang,
                                     voice_id=tts_voice,
-                                    config=tts_config
+                                    config=tts_config,
+                                    normalize=False
                                 )
                             except Exception as exc:
                                 raise RuntimeError(
