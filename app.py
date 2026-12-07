@@ -457,14 +457,12 @@ class OfflineTTSEngine:
         return ""
 
     @classmethod
-    def _synthesize_with_piper(
+    def _resolve_piper_voice(
         cls,
-        clean_text: str,
-        raw_wav_path: str,
         lang_code: str,
         voice_id: str,
         config: dict
-    ):
+    ) -> tuple[str, str, str, int]:
         binary = str(config.get("piper_binary") or "").strip() or find_piper_binary()
         if binary and not os.path.isfile(binary):
             binary = shutil.which(binary) or binary
@@ -493,6 +491,7 @@ class OfflineTTSEngine:
         if voice is not None:
             model_path = voice["path"]
             json_path = voice["json_path"]
+            max_speaker = max(0, int(voice.get("num_speakers", 1)) - 1)
         else:
             model_path = os.path.abspath(os.path.expanduser(chosen))
             if not os.path.isfile(model_path) or not model_path.lower().endswith(".onnx"):
@@ -503,27 +502,28 @@ class OfflineTTSEngine:
             json_path = model_path + ".json"
             if not os.path.isfile(json_path):
                 json_path = ""
+            max_speaker = max(
+                0, int(piper_model_info(model_path)["num_speakers"]) - 1
+            )
 
-        cmd = [binary, "-m", model_path, "-f", raw_wav_path]
-        if json_path and os.path.isfile(json_path):
-            cmd.extend(["-c", json_path])
+        return binary, model_path, json_path, max_speaker
+
+    @staticmethod
+    def _piper_synthesis_options(config: dict, max_speaker: int) -> list[str]:
+        options: list[str] = []
 
         speed = float(config.get("piper_speed", PIPER_SPEED_DEFAULT) or PIPER_SPEED_DEFAULT)
         speed = min(4.0, max(0.25, speed))
         length_scale = 1.0 / speed
         if abs(length_scale - 1.0) > 1e-6:
-            cmd.extend(["--length-scale", f"{length_scale:.3f}"])
+            options.extend(["--length-scale", f"{length_scale:.3f}"])
 
         speaker = int(config.get("piper_speaker", 0) or 0)
-        if voice is not None:
-            max_speaker = max(0, int(voice.get("num_speakers", 1)) - 1)
-        else:
-            max_speaker = max(0, int(piper_model_info(model_path)["num_speakers"]) - 1)
         speaker = min(speaker, max_speaker)
         if speaker > 0:
-            cmd.extend(["--speaker", str(speaker)])
+            options.extend(["--speaker", str(speaker)])
 
-        cmd.extend([
+        options.extend([
             "--noise-scale",
             f"{float(config.get('piper_noise_scale', PIPER_NOISE_SCALE_DEFAULT)):.3f}",
             "--noise-w-scale",
@@ -531,6 +531,25 @@ class OfflineTTSEngine:
             "--sentence-silence",
             f"{float(config.get('piper_sentence_silence', PIPER_SENTENCE_SILENCE_DEFAULT)):.3f}",
         ])
+        return options
+
+    @classmethod
+    def _synthesize_with_piper(
+        cls,
+        clean_text: str,
+        raw_wav_path: str,
+        lang_code: str,
+        voice_id: str,
+        config: dict
+    ):
+        binary, model_path, json_path, max_speaker = cls._resolve_piper_voice(
+            lang_code, voice_id, config
+        )
+
+        cmd = [binary, "-m", model_path, "-f", raw_wav_path]
+        if json_path and os.path.isfile(json_path):
+            cmd.extend(["-c", json_path])
+        cmd.extend(cls._piper_synthesis_options(config, max_speaker))
 
         try:
             result = subprocess.run(
@@ -552,6 +571,134 @@ class OfflineTTSEngine:
 
         if not os.path.isfile(raw_wav_path) or os.path.getsize(raw_wav_path) == 0:
             raise RuntimeError("Piper TTS produced no audio output.")
+
+    @classmethod
+    def synthesize_many_to_wav(
+        cls,
+        texts: list[str],
+        out_dir: str,
+        lang_code: str = "",
+        voice_id: str = "",
+        config: dict | None = None,
+        progress_callback=None
+    ) -> list[str]:
+        """Synthesizes one WAV per text, loading the Piper model only once when possible."""
+        config = config or tts_settings_snapshot()
+        clean_texts = [
+            re.sub(r"\s+", " ", str(text)).strip()
+            for text in texts
+        ]
+        clean_texts = [text for text in clean_texts if text]
+        if not clean_texts:
+            return []
+
+        os.makedirs(out_dir, exist_ok=True)
+        total = len(clean_texts)
+
+        if config.get("backend") != TTS_BACKEND_PIPER:
+            paths: list[str] = []
+            for idx, text in enumerate(clean_texts, start=1):
+                out_path = os.path.join(out_dir, f"tts_{idx:05d}.wav")
+                cls.synthesize_to_wav(
+                    text, out_path, lang_code=lang_code,
+                    voice_id=voice_id, config=config
+                )
+                paths.append(out_path)
+                if progress_callback:
+                    progress_callback(idx, total)
+            return paths
+
+        binary, model_path, json_path, max_speaker = cls._resolve_piper_voice(
+            lang_code, voice_id, config
+        )
+        input_path = os.path.join(out_dir, "piper_input.txt")
+        with open(input_path, "w", encoding="utf-8") as handle:
+            for text in clean_texts:
+                handle.write(text + "\n")
+
+        cmd = [binary, "-m", model_path]
+        if json_path and os.path.isfile(json_path):
+            cmd.extend(["-c", json_path])
+        cmd.extend([
+            "-i", input_path,
+            "-d", out_dir,
+            "--output-dir-naming", "timestamp",
+        ])
+        cmd.extend(cls._piper_synthesis_options(config, max_speaker))
+
+        written_paths: list[str] = []
+        stderr_tail: list[str] = []
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+        except OSError as exc:
+            raise RuntimeError(f"Could not start Piper TTS:\n\n{exc}") from exc
+
+        try:
+            assert proc.stderr is not None
+            for raw_line in proc.stderr:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                stderr_tail.append(line)
+                if len(stderr_tail) > 40:
+                    stderr_tail.pop(0)
+                if "Wrote " in line:
+                    candidate = line.split("Wrote ", 1)[1].strip()
+                    if candidate:
+                        written_paths.append(candidate)
+                    if progress_callback:
+                        progress_callback(min(len(written_paths), total), total)
+            return_code = proc.wait()
+        finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+        if return_code != 0:
+            detail = "\n".join(stderr_tail[-8:]) or f"Exit code {return_code}"
+            raise RuntimeError(f"Batch Piper TTS failed:\n\n{detail}")
+
+        if (
+            len(written_paths) == total
+            and all(os.path.isfile(path) for path in written_paths)
+        ):
+            return written_paths
+
+        files = [
+            os.path.join(out_dir, name)
+            for name in os.listdir(out_dir)
+            if name.lower().endswith(".wav")
+        ]
+
+        def sort_key(file_path: str):
+            stem = os.path.splitext(os.path.basename(file_path))[0]
+            try:
+                order = int(stem)
+            except ValueError:
+                order = 0
+            try:
+                mtime = os.stat(file_path).st_mtime_ns
+            except OSError:
+                mtime = 0
+            return (order, mtime, file_path)
+
+        files.sort(key=sort_key)
+        if len(files) != total:
+            raise RuntimeError(
+                f"Piper produced {len(files)} audio file(s) for {total} line(s).\n\n"
+                "Try exporting again, or use a single line to isolate the problem."
+            )
+
+        if progress_callback:
+            progress_callback(total, total)
+        return files
 
     @classmethod
     def synthesize_to_wav(
@@ -1076,24 +1223,69 @@ class AudioExportWorker(QThread):
         try:
             # Stage 1: Synthesize offline TTS WAV files if sequence uses "trans"
             if needs_trans:
-                for idx, item in enumerate(items, start=1):
-                    if self._cancelled:
-                        self.export_cancelled.emit()
-                        return
-                    step += 1
-                    self.progress_updated.emit(
-                        step, total_steps, f"Synthesizing offline TTS ({idx}/{len(items)})..."
-                    )
-                    if item["translation"]:
-                        wav_path = os.path.join(tmp_dir, f"tts_{idx:04d}.wav")
-                        OfflineTTSEngine.synthesize_to_wav(
-                            text=item["translation"],
-                            out_wav_path=wav_path,
+                stage_start = step
+                stage_end = step + len(items)
+                tts_items = [item for item in items if item["translation"]]
+
+                if tts_items:
+                    def on_tts_progress(done: int, total: int):
+                        self.progress_updated.emit(
+                            stage_start + min(done, len(items)),
+                            total_steps,
+                            f"Synthesizing offline TTS ({done}/{total})..."
+                        )
+
+                    try:
+                        wav_paths = OfflineTTSEngine.synthesize_many_to_wav(
+                            [item["translation"] for item in tts_items],
+                            os.path.join(tmp_dir, "tts"),
                             lang_code=tts_lang,
                             voice_id=tts_voice,
-                            config=tts_config
+                            config=tts_config,
+                            progress_callback=on_tts_progress
                         )
-                        item["tts_wav"] = wav_path
+                        if len(wav_paths) != len(tts_items):
+                            raise RuntimeError(
+                                f"Batch TTS returned {len(wav_paths)} file(s) "
+                                f"for {len(tts_items)} line(s)."
+                            )
+                        for item, wav_path in zip(tts_items, wav_paths):
+                            item["tts_wav"] = wav_path
+                    except Exception as batch_error:
+                        self.progress_updated.emit(
+                            stage_start, total_steps,
+                            "Batch TTS failed; retrying line by line..."
+                        )
+                        for idx, item in enumerate(items, start=1):
+                            if self._cancelled:
+                                self.export_cancelled.emit()
+                                return
+                            step = stage_start + idx
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Synthesizing offline TTS ({idx}/{len(items)})..."
+                            )
+                            if not item["translation"]:
+                                continue
+                            wav_path = os.path.join(
+                                tmp_dir, f"tts_fallback_{idx:05d}.wav"
+                            )
+                            try:
+                                OfflineTTSEngine.synthesize_to_wav(
+                                    text=item["translation"],
+                                    out_wav_path=wav_path,
+                                    lang_code=tts_lang,
+                                    voice_id=tts_voice,
+                                    config=tts_config
+                                )
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"TTS failed for line {idx}: {exc}\n\n"
+                                    f"Batch attempt failed with:\n{batch_error}"
+                                ) from exc
+                            item["tts_wav"] = wav_path
+
+                step = stage_end
 
             # Stage 2: Assemble via FFmpeg
             if mode == "separate":
@@ -1110,7 +1302,8 @@ class AudioExportWorker(QThread):
                     filename = f"{idx:04d}_{item['start']:.2f}-{item['end']:.2f}.{ext}"
                     out_file = os.path.join(self.target_path, filename)
                     self._render_single_line_file(
-                        item, sequence, leading_silence_sec, seg_pause_sec, codec_args, out_file
+                        item, sequence, leading_silence_sec, seg_pause_sec,
+                        codec_args, out_file
                     )
                     exported_count += 1
 
@@ -1229,7 +1422,11 @@ class AudioExportWorker(QThread):
                 concat_labels.append(lbl)
             elif token == "trans" and tts_idx >= 0:
                 lbl = f"[t{step_i}]"
-                filter_parts.append(f"[{tts_idx}:a]asetpts=PTS-STARTPTS{lbl}")
+                filter_parts.append(
+                    f"[{tts_idx}:a]aresample=44100,"
+                    f"aformat=channel_layouts=stereo,"
+                    f"asetpts=PTS-STARTPTS{lbl}"
+                )
                 concat_labels.append(lbl)
 
         if not concat_labels:
