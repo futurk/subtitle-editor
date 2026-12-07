@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
     QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
     QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
-    QProgressDialog
+    QProgressDialog, QDoubleSpinBox
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -1245,6 +1245,182 @@ class MergeShortLinesDialog(QDialog):
                     item.setBackground(colors["merged_bg"])
                     item.setForeground(colors["merged_fg"])
                 self.preview_table.setItem(row, col, item)
+
+
+# --- Manual Subtitle Offset Dialog ---
+
+class OffsetSubtitlesDialog(QDialog):
+    PREVIEW_LIMIT = 200
+
+    def __init__(self, subtitles: list[dict], selected_indices: list[int], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Shift Subtitle Timings")
+        self.resize(840, 500)
+
+        self._subtitles = subtitles
+        self._selected_indices = sorted({
+            idx for idx in selected_indices if 0 <= idx < len(subtitles)
+        })
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Offset:"))
+
+        self.spin_offset = QDoubleSpinBox()
+        self.spin_offset.setRange(-86400.0, 86400.0)
+        self.spin_offset.setDecimals(3)
+        self.spin_offset.setSingleStep(0.1)
+        self.spin_offset.setSuffix(" s")
+        self.spin_offset.setValue(0.0)
+        self.spin_offset.setMinimumWidth(130)
+        self.spin_offset.valueChanged.connect(self._update_preview)
+        controls.addWidget(self.spin_offset)
+
+        for label, delta in (("-1 s", -1.0), ("-0.1 s", -0.1), ("+0.1 s", 0.1), ("+1 s", 1.0)):
+            btn = QPushButton(label)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.clicked.connect(lambda _checked=False, d=delta: self._nudge(d))
+            controls.addWidget(btn)
+
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        self.chk_selected = QCheckBox(
+            f"Apply only to selected rows ({len(self._selected_indices)})"
+        )
+        self.chk_selected.setEnabled(bool(self._selected_indices))
+        self.chk_selected.setChecked(
+            0 < len(self._selected_indices) < len(subtitles)
+        )
+        self.chk_selected.toggled.connect(self._update_preview)
+        layout.addWidget(self.chk_selected)
+
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet("font-weight: bold; color: #4caf50;")
+        layout.addWidget(self.lbl_summary)
+
+        self.preview_table = QTableWidget(0, 4)
+        self.preview_table.setHorizontalHeaderLabels(
+            ["Line", "Before (start → end)", "After (start → end)", "Subtitle Text"]
+        )
+        for col in (0, 1, 2):
+            self.preview_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        self.preview_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.Stretch
+        )
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.preview_table.setWordWrap(True)
+        apply_table_theme(self.preview_table)
+        layout.addWidget(self.preview_table, stretch=1)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Apply Offset")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self._update_preview()
+
+    def _nudge(self, delta: float):
+        self.spin_offset.setValue(self.spin_offset.value() + delta)
+
+    def _target_indices(self) -> list[int]:
+        use_selected = (
+            self.chk_selected.isChecked() and bool(self._selected_indices)
+        )
+        return self._selected_indices if use_selected else list(range(len(self._subtitles)))
+
+    def _update_preview(self, *_args):
+        delta = self.spin_offset.value()
+        indices = self._target_indices()
+        ok_button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_button.setEnabled(abs(delta) > 1e-9 and bool(indices))
+
+        self.preview_table.setUpdatesEnabled(False)
+        self.preview_table.setRowCount(0)
+        self.preview_table.setRowCount(min(len(indices), self.PREVIEW_LIMIT))
+
+        clamped = 0
+        colors = get_theme_colors()
+        for row, idx in enumerate(indices[:self.PREVIEW_LIMIT]):
+            sub = self._subtitles[idx]
+            start = float(sub["start"])
+            end = float(sub["end"])
+            new_start = start + delta
+            new_end = end + delta
+            is_clamped = new_start < 0.0 or new_end < 0.0
+            if is_clamped:
+                clamped += 1
+            new_start = max(0.0, new_start)
+            new_end = max(0.0, new_end)
+            if new_end <= new_start:
+                new_end = new_start + 0.05
+
+            items = [
+                QTableWidgetItem(str(idx + 1)),
+                QTableWidgetItem(f"{format_srt_time(start)} → {format_srt_time(end)}"),
+                QTableWidgetItem(f"{format_srt_time(new_start)} → {format_srt_time(new_end)}"),
+                QTableWidgetItem(sub.get("text", "")),
+            ]
+            items[0].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if is_clamped:
+                for item in items:
+                    item.setBackground(colors["active_bg"])
+                    item.setForeground(colors["active_fg"])
+            for col, item in enumerate(items):
+                self.preview_table.setItem(row, col, item)
+
+        # Count clamped rows beyond the preview window too.
+        for idx in indices[self.PREVIEW_LIMIT:]:
+            sub = self._subtitles[idx]
+            if float(sub["start"]) + delta < 0.0 or float(sub["end"]) + delta < 0.0:
+                clamped += 1
+
+        self.preview_table.setUpdatesEnabled(True)
+        if self.preview_table.rowCount():
+            self.preview_table.resizeRowsToContents()
+
+        if abs(delta) <= 1e-9:
+            self.lbl_summary.setText("Enter a positive or negative offset to shift subtitle timings.")
+            return
+
+        sign = "+" if delta > 0 else ""
+        summary = (
+            f"{len(indices)} line(s) will shift by {sign}{delta:.3f} s."
+        )
+        if clamped:
+            summary += f" {clamped} line(s) before 00:00 will be clamped."
+        if len(indices) > self.PREVIEW_LIMIT:
+            summary += f" Showing first {self.PREVIEW_LIMIT} lines."
+        self.lbl_summary.setText(summary)
+
+    def get_result(self) -> list[dict]:
+        delta = self.spin_offset.value()
+        result = copy.deepcopy(self._subtitles)
+        if abs(delta) <= 1e-9:
+            return result
+
+        indices = self._target_indices()
+        for idx in indices:
+            sub = result[idx]
+            start = max(0.0, float(sub["start"]) + delta)
+            end = max(0.0, float(sub["end"]) + delta)
+            if end <= start:
+                end = start + 0.05
+            sub["start"] = round(start, 3)
+            sub["end"] = round(end, 3)
+
+        if len(indices) < len(result):
+            result.sort(key=lambda item: item["start"])
+        return result
 
 
 # --- Whisper.cpp Workers & Dialog ---
@@ -2983,8 +3159,13 @@ class SubtitleEditor(QMainWindow):
         act_whisper.setShortcut(QKeySequence("Ctrl+G"))
         act_whisper.triggered.connect(self.generate_subtitles_with_whisper)
 
+        act_offset = QAction("Shift Subtitles (Offset)...", self)
+        act_offset.setShortcut(QKeySequence("Ctrl+T"))
+        act_offset.triggered.connect(self.open_offset_subtitles_dialog)
+
         tools_menu.addAction(act_whisper)
         tools_menu.addSeparator()
+        tools_menu.addAction(act_offset)
         tools_menu.addAction(act_merge_short)
 
     def _update_language_menu_label(self):
@@ -3305,6 +3486,28 @@ class SubtitleEditor(QMainWindow):
         main_layout.addWidget(self.plot_widget, stretch=1)
 
     # --- Tools: Merge Short Lines Dialog ---
+
+    def open_offset_subtitles_dialog(self):
+        if not self.subtitles:
+            QMessageBox.information(
+                self, "Shift Subtitles",
+                "Load or create subtitle lines first."
+            )
+            return
+
+        selected_rows = sorted({
+            index.row() for index in self.table.selectionModel().selectedRows()
+        })
+        dlg = OffsetSubtitlesDialog(self.subtitles, selected_rows, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        result = dlg.get_result()
+        if result != self.subtitles:
+            self._push_undo_snapshot()
+            self.subtitles = result
+            self._rebuild_table_and_regions()
+            self._update_find_counter()
 
     def open_merge_short_lines_dialog(self):
         if len(self.subtitles) < 2:
