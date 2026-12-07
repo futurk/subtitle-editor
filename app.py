@@ -12,6 +12,7 @@ import tempfile
 import platform
 import subprocess
 import urllib.request
+import urllib.error
 import numpy as np
 import pyqtgraph as pg
 
@@ -2016,6 +2017,1042 @@ class TTSSettingsDialog(QDialog):
             worker.wait(15000)
         self._preview_worker = None
         self._discard_preview_file()
+        super().done(result)
+
+
+# --- Subtitle Translation ---
+
+TRANSLATE_ENGINE_OPENAI = "openai_compatible"
+TRANSLATE_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+TRANSLATE_DEFAULT_BATCH_SIZE = 20
+
+
+def translate_settings_snapshot() -> dict:
+    settings = _app_settings()
+
+    env_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    env_base = os.environ.get("OPENAI_BASE_URL", "").strip()
+    env_model = os.environ.get("OPENAI_MODEL", "").strip()
+
+    try:
+        saved_key = str(settings.value("translate/openai_api_key", "") or "").strip()
+        saved_base = str(settings.value("translate/openai_base_url", "") or "").strip()
+        saved_model = str(settings.value("translate/openai_model", "") or "").strip()
+    except Exception:
+        saved_key = saved_base = saved_model = ""
+
+    def read_float(key: str, default: float, minimum: float, maximum: float) -> float:
+        try:
+            value = float(settings.value(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return min(maximum, max(minimum, value))
+
+    def read_int(key: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            value = int(settings.value(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return min(maximum, max(minimum, value))
+
+    remember_value = settings.value("translate/openai_remember_key", None)
+    if remember_value is None:
+        remember = bool(saved_key)
+    elif isinstance(remember_value, bool):
+        remember = remember_value
+    else:
+        remember = str(remember_value).strip().lower() in ("1", "true", "yes", "on")
+
+    send_all_value = settings.value("translate/openai_send_all", False)
+    if isinstance(send_all_value, bool):
+        send_all = send_all_value
+    else:
+        send_all = str(send_all_value).strip().lower() in ("1", "true", "yes", "on")
+
+    return {
+        "engine": TRANSLATE_ENGINE_OPENAI,
+        "base_url": env_base or saved_base or TRANSLATE_DEFAULT_BASE_URL,
+        "model": env_model or saved_model,
+        "api_key": env_key or saved_key,
+        "saved_api_key": saved_key,
+        "api_key_from_env": bool(env_key),
+        "remember_key": remember,
+        "temperature": read_float("translate/openai_temperature", 0.0, 0.0, 2.0),
+        "batch_size": read_int(
+            "translate/openai_batch_size", TRANSLATE_DEFAULT_BATCH_SIZE, 1, 100
+        ),
+        "send_all": send_all,
+    }
+
+
+def save_translate_settings(config: dict):
+    settings = _app_settings()
+    settings.setValue("translate/engine", TRANSLATE_ENGINE_OPENAI)
+    settings.setValue("translate/openai_base_url", config.get("base_url", ""))
+    settings.setValue("translate/openai_model", config.get("model", ""))
+    settings.setValue("translate/openai_temperature", config.get("temperature", 0.0))
+    settings.setValue("translate/openai_batch_size", config.get("batch_size", TRANSLATE_DEFAULT_BATCH_SIZE))
+    settings.setValue("translate/openai_send_all", bool(config.get("send_all")))
+    settings.setValue("translate/openai_remember_key", bool(config.get("remember_key")))
+
+    if config.get("remember_key") and config.get("entered_api_key"):
+        settings.setValue("translate/openai_api_key", config["entered_api_key"])
+    elif not config.get("remember_key"):
+        settings.remove("translate/openai_api_key")
+
+    settings.sync()
+
+
+def language_display_name(code: str) -> str:
+    normalized = (code or "").strip()
+    for lang_code, label in COMMON_LANGUAGES:
+        if lang_code and lang_code.lower() == normalized.lower():
+            return label.split(" (")[0]
+    return normalized or "the source language"
+
+
+class TranslationError(Exception):
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class OpenAITranslationEngine:
+    """Adapter for OpenAI-compatible /chat/completions endpoints."""
+
+    @staticmethod
+    def models_url(base_url: str) -> str:
+        base = (base_url or "").strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[:-len("/chat/completions")]
+        if base.endswith("/models"):
+            return base
+        return base + "/models"
+
+    @staticmethod
+    def validate_config(config: dict) -> str:
+        base_url = str(config.get("base_url") or "").strip()
+        model = str(config.get("model") or "").strip()
+        api_key = str(config.get("api_key") or "").strip()
+
+        if not base_url:
+            return "Enter the API base URL."
+        if not base_url.lower().startswith(("http://", "https://")):
+            return "The base URL must start with http:// or https://."
+        if not model:
+            return "Enter the model name."
+        if "api.openai.com" in base_url.lower() and not api_key:
+            return "An API key is required for the OpenAI endpoint."
+        return ""
+
+    @staticmethod
+    def _strip_code_fence(text: str) -> str:
+        text = text.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+            if text.endswith("```"):
+                text = text[:-3].rstrip()
+        return text
+
+    @staticmethod
+    def _extract_api_error(body: str) -> str:
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        error = data.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("code") or "").strip()
+        if isinstance(error, str):
+            return error.strip()
+        return str(data.get("message") or "").strip()
+
+    @classmethod
+    def _parse_content(cls, content, requested_ids: set[int]) -> dict[int, str]:
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise TranslationError("The translation API returned an empty response.")
+
+        text = cls._strip_code_fence(content)
+        starts = [pos for pos in (text.find("{"), text.find("[")) if pos >= 0]
+        if not starts:
+            raise TranslationError(
+                "The translation API did not return valid JSON.\n\n"
+                f"Response:\n{text[:500]}"
+            )
+
+        try:
+            payload, _end = json.JSONDecoder().raw_decode(text[min(starts):])
+        except ValueError as exc:
+            raise TranslationError(
+                "Could not parse the translation response as JSON.\n\n"
+                f"Response:\n{text[:500]}"
+            ) from exc
+
+        if isinstance(payload, dict):
+            translations = payload.get("translations")
+            if translations is None and all(str(key).isdigit() for key in payload.keys()):
+                translations = [
+                    {"id": int(key), "text": value}
+                    for key, value in payload.items()
+                ]
+        elif isinstance(payload, list):
+            translations = payload
+        else:
+            translations = None
+
+        if not isinstance(translations, list):
+            if isinstance(translations, dict):
+                translations = [
+                    {"id": key, "text": value}
+                    for key, value in translations.items()
+                ]
+            else:
+                raise TranslationError(
+                    "The translation API response did not contain a translations list."
+                )
+
+        result: dict[int, str] = {}
+        for item in translations:
+            if not isinstance(item, dict):
+                continue
+            try:
+                item_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            value = item.get("text", item.get("translation", ""))
+            if value is None:
+                value = ""
+            result[item_id] = str(value).strip()
+
+        if set(result.keys()) != requested_ids:
+            missing = sorted(requested_ids - set(result.keys()))
+            extra = sorted(set(result.keys()) - requested_ids)
+            details = []
+            if missing:
+                details.append(f"missing ids: {missing[:10]}")
+            if extra:
+                details.append(f"unexpected ids: {extra[:10]}")
+            raise TranslationError(
+                "The translation API returned the wrong number of lines"
+                + (f" ({'; '.join(details)})" if details else "")
+                + "."
+            )
+        return result
+
+    @classmethod
+    def translate_batch(
+        cls,
+        items: list[tuple[int, str]],
+        source_lang: str,
+        target_lang: str,
+        config: dict
+    ) -> dict[int, str]:
+        base_url = str(config.get("base_url") or "").strip().rstrip("/")
+        model = str(config.get("model") or "").strip()
+        api_key = str(config.get("api_key") or "").strip()
+
+        source_name = (
+            "the source language (auto-detect it)"
+            if not source_lang or source_lang == "auto"
+            else language_display_name(source_lang)
+        )
+        target_name = language_display_name(target_lang)
+
+        system_prompt = (
+            "You are a professional subtitle translator. "
+            f"Translate every input line from {source_name} into {target_name}. "
+            "Keep translations natural, concise, and suitable for subtitles. "
+            "Preserve meaning, names, numbers, and punctuation. "
+            "Return exactly one translation for every input id. "
+            "Do not merge, split, reorder, omit, or add lines. "
+            "Do not include explanations or notes. "
+            "Return only valid JSON in this exact shape: "
+            '{"translations":[{"id":0,"text":"..."}]}'
+        )
+        user_content = json.dumps(
+            {"lines": [{"id": item_id, "text": text} for item_id, text in items]},
+            ensure_ascii=False
+        )
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": float(config.get("temperature", 0.0)),
+            "stream": False,
+        }
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        request = urllib.request.Request(
+            (
+                base_url
+                if base_url.endswith("/chat/completions")
+                else base_url + "/chat/completions"
+            ),
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST"
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                body = response.read().decode("utf-8-sig", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                error_body = exc.read().decode("utf-8-sig", errors="replace")
+            except Exception:
+                error_body = ""
+            message = cls._extract_api_error(error_body) or str(exc.reason)
+            hints = {
+                401: "Check the API key.",
+                403: "The API key may not have access to this model.",
+                404: "Check the base URL and model name.",
+                429: "Rate limit exceeded. Try a smaller batch or wait.",
+            }
+            hint = hints.get(exc.code, "")
+            raise TranslationError(
+                f"Translation API error (HTTP {exc.code}): {message}"
+                + (f"\n\n{hint}" if hint else ""),
+                retryable=exc.code == 429 or exc.code >= 500
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise TranslationError(
+                f"Could not reach the translation endpoint:\n{exc.reason}",
+                retryable=True
+            ) from exc
+        except (TimeoutError, OSError) as exc:
+            raise TranslationError(
+                f"The translation request failed:\n{exc}",
+                retryable=True
+            ) from exc
+
+        try:
+            data = json.loads(body)
+        except ValueError as exc:
+            raise TranslationError(
+                "The translation API returned invalid JSON.\n\n"
+                f"Response:\n{body[:500]}"
+            ) from exc
+
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            message = cls._extract_api_error(body)
+            raise TranslationError(
+                "The translation API response did not contain a message."
+                + (f"\n\n{message}" if message else "")
+            ) from exc
+
+        requested_ids = {item_id for item_id, _text in items}
+        return cls._parse_content(content, requested_ids)
+
+
+class FetchModelsWorker(QThread):
+    models_ready = pyqtSignal(list)
+    fetch_failed = pyqtSignal(str)
+
+    def __init__(self, base_url: str, api_key: str = "", parent=None):
+        super().__init__(parent)
+        self.base_url = base_url
+        self.api_key = api_key
+        self._cancelled = False
+        self._response = None
+
+    def cancel(self):
+        self._cancelled = True
+        response = self._response
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def run(self):
+        base_url = (self.base_url or "").strip()
+        if not base_url:
+            self.fetch_failed.emit("Enter the API base URL first.")
+            return
+
+        headers = {"Accept": "application/json"}
+        if self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key.strip()}"
+
+        url = OpenAITranslationEngine.models_url(base_url)
+        request = urllib.request.Request(url, headers=headers, method="GET")
+
+        try:
+            response = urllib.request.urlopen(request, timeout=20)
+            self._response = response
+            with response:
+                body = response.read().decode("utf-8-sig", errors="replace")
+            self._response = None
+        except urllib.error.HTTPError as exc:
+            self._response = None
+            if self._cancelled:
+                return
+            try:
+                error_body = exc.read().decode("utf-8-sig", errors="replace")
+            except Exception:
+                error_body = ""
+            message = (
+                OpenAITranslationEngine._extract_api_error(error_body)
+                or str(exc.reason)
+            )
+            self.fetch_failed.emit(
+                f"Could not fetch models (HTTP {exc.code}): {message}"
+            )
+            return
+        except urllib.error.URLError as exc:
+            self._response = None
+            if self._cancelled:
+                return
+            self.fetch_failed.emit(f"Could not reach the models endpoint:\n{exc.reason}")
+            return
+        except (TimeoutError, OSError, ValueError) as exc:
+            self._response = None
+            if self._cancelled:
+                return
+            self.fetch_failed.emit(f"Could not fetch models:\n{exc}")
+            return
+
+        if self._cancelled:
+            return
+
+        try:
+            data = json.loads(body)
+        except ValueError:
+            self.fetch_failed.emit(
+                "The models endpoint returned invalid JSON.\n\n"
+                f"Response:\n{body[:400]}"
+            )
+            return
+
+        if isinstance(data, dict):
+            items = data.get("data")
+            if items is None:
+                items = data.get("models")
+            if items is None:
+                items = []
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+
+        models: set[str] = set()
+        for item in items:
+            if isinstance(item, str):
+                model_id = item
+            elif isinstance(item, dict):
+                model_id = (
+                    item.get("id")
+                    or item.get("name")
+                    or item.get("model")
+                    or ""
+                )
+            else:
+                continue
+            model_id = str(model_id).strip()
+            if model_id:
+                models.add(model_id)
+
+        if not models:
+            self.fetch_failed.emit("The endpoint returned no models.")
+            return
+
+        self.models_ready.emit(sorted(models, key=str.lower))
+
+
+class TranslationWorker(QThread):
+    progress = pyqtSignal(int, int, str)      # done, total, status
+    finished_ok = pyqtSignal(dict, list)     # row -> translation, failures [(row, error)]
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(
+        self,
+        items: list[tuple[int, str]],
+        source_lang: str,
+        target_lang: str,
+        config: dict,
+        parent=None
+    ):
+        super().__init__(parent)
+        self.items = items
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.config = dict(config)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def _sleep(self, seconds: float) -> bool:
+        end = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < end:
+            if self._cancelled:
+                return False
+            time.sleep(0.1)
+        return True
+
+    def _translate_single(
+        self,
+        item: tuple[int, str],
+        results: dict[int, str],
+        failures: list[tuple[int, str]]
+    ):
+        for attempt in range(3):
+            if self._cancelled:
+                return
+            try:
+                results.update(
+                    OpenAITranslationEngine.translate_batch(
+                        [item], self.source_lang, self.target_lang, self.config
+                    )
+                )
+                return
+            except TranslationError as exc:
+                if not exc.retryable or attempt == 2:
+                    failures.append((item[0], str(exc)))
+                    return
+                if not self._sleep(0.6 * (2 ** attempt)):
+                    return
+
+    def _translate_batch(
+        self,
+        batch: list[tuple[int, str]],
+        results: dict[int, str],
+        failures: list[tuple[int, str]]
+    ):
+        for attempt in range(3):
+            if self._cancelled:
+                return
+            try:
+                results.update(
+                    OpenAITranslationEngine.translate_batch(
+                        batch, self.source_lang, self.target_lang, self.config
+                    )
+                )
+                return
+            except TranslationError as exc:
+                if not exc.retryable or attempt == 2:
+                    break
+                if not self._sleep(0.6 * (2 ** attempt)):
+                    return
+
+        # A failed batch is retried line by line so one bad line cannot block the rest.
+        for item in batch:
+            if self._cancelled:
+                return
+            self._translate_single(item, results, failures)
+
+    def run(self):
+        error = OpenAITranslationEngine.validate_config(self.config)
+        if error:
+            self.failed.emit(error)
+            return
+
+        total = len(self.items)
+        if total == 0:
+            self.finished_ok.emit({}, [])
+            return
+
+        if self.config.get("send_all"):
+            batch_size = max(1, total)
+        else:
+            batch_size = max(1, min(100, int(self.config.get("batch_size", 20) or 20)))
+        results: dict[int, str] = {}
+        failures: list[tuple[int, str]] = []
+        processed = 0
+
+        self.progress.emit(0, total, "Starting translation...")
+
+        for start in range(0, total, batch_size):
+            if self._cancelled:
+                self.cancelled.emit()
+                return
+            batch = self.items[start:start + batch_size]
+            self._translate_batch(batch, results, failures)
+            processed += len(batch)
+            self.progress.emit(
+                processed, total,
+                f"Translated {processed}/{total} line(s)..."
+            )
+
+        if self._cancelled:
+            self.cancelled.emit()
+            return
+        self.finished_ok.emit(results, failures)
+
+
+class TranslateSubtitlesDialog(QDialog):
+    def __init__(
+        self,
+        subtitles: list[dict],
+        selected_indices: list[int],
+        source_lang: str = "",
+        translation_lang: str = "",
+        parent=None
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Translate Subtitles")
+        self.resize(720, 720)
+
+        self._subtitles = subtitles
+        self._selected_indices = sorted({
+            idx for idx in selected_indices if 0 <= idx < len(subtitles)
+        })
+        self._config = translate_settings_snapshot()
+        self._test_worker: TranslationWorker | None = None
+        self._fetch_worker: FetchModelsWorker | None = None
+        self._request_items: list[tuple[int, str]] = []
+        self._request_source = ""
+        self._request_target = ""
+        self._request_config: dict = {}
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        engine_group = QGroupBox("Translation Engine")
+        engine_layout = QVBoxLayout(engine_group)
+        engine_form = QFormLayout()
+        engine_form.setSpacing(8)
+
+        self.combo_engine = QComboBox()
+        self.combo_engine.addItem("OpenAI-compatible", TRANSLATE_ENGINE_OPENAI)
+        engine_form.addRow("Engine:", self.combo_engine)
+
+        self.edit_base_url = QLineEdit()
+        self.edit_base_url.setPlaceholderText("https://api.openai.com/v1")
+        engine_form.addRow("Base URL:", self.edit_base_url)
+
+        self.combo_model = QComboBox()
+        self.combo_model.setEditable(True)
+        self.combo_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.combo_model.lineEdit() is not None:
+            self.combo_model.lineEdit().setPlaceholderText(
+                "e.g. gpt-4o-mini or a local model name"
+            )
+        self.btn_fetch_models = QPushButton("Fetch Models")
+        self.btn_fetch_models.setToolTip(
+            "Query the endpoint's /models route and list available models."
+        )
+        model_row = QWidget()
+        model_layout = QHBoxLayout(model_row)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.addWidget(self.combo_model, 1)
+        model_layout.addWidget(self.btn_fetch_models)
+        engine_form.addRow("Model:", model_row)
+
+        self.edit_api_key = QLineEdit()
+        self.edit_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        engine_form.addRow("API Key:", self.edit_api_key)
+
+        self.chk_remember_key = QCheckBox("Remember API key in app settings")
+        self.chk_remember_key.setToolTip(
+            "When unchecked, the key is used only for this session."
+        )
+        engine_form.addRow("", self.chk_remember_key)
+
+        self.spin_temperature = QDoubleSpinBox()
+        self.spin_temperature.setRange(0.0, 2.0)
+        self.spin_temperature.setDecimals(2)
+        self.spin_temperature.setSingleStep(0.1)
+        self.spin_temperature.setValue(0.0)
+        engine_form.addRow("Temperature:", self.spin_temperature)
+
+        self.spin_batch_size = QSpinBox()
+        self.spin_batch_size.setRange(1, 100)
+        self.spin_batch_size.setValue(TRANSLATE_DEFAULT_BATCH_SIZE)
+        self.spin_batch_size.setToolTip(
+            "Large batches may exceed the model's output-token limit."
+        )
+        engine_form.addRow("Lines per Request:", self.spin_batch_size)
+
+        self.chk_send_all = QCheckBox("Send all lines in one request (ignore batch size)")
+        self.chk_send_all.setToolTip(
+            "Sends every targeted line in a single request. "
+            "May exceed the model's output-token limit for large files."
+        )
+        engine_form.addRow("", self.chk_send_all)
+
+        engine_layout.addLayout(engine_form)
+
+        self.lbl_engine_status = QLabel("")
+        self.lbl_engine_status.setWordWrap(True)
+        self.lbl_engine_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        engine_layout.addWidget(self.lbl_engine_status)
+        layout.addWidget(engine_group)
+
+        language_group = QGroupBox("Languages")
+        language_layout = QVBoxLayout(language_group)
+        language_form = QFormLayout()
+        language_form.setSpacing(8)
+
+        self.combo_source = self._build_language_combo(include_auto=True, current=source_lang)
+        self.combo_target = self._build_language_combo(
+            include_auto=False, current=translation_lang
+        )
+        language_form.addRow("Source Language:", self.combo_source)
+        language_form.addRow("Target Language:", self.combo_target)
+
+        self.chk_selected = QCheckBox(
+            f"Translate only selected rows ({len(self._selected_indices)})"
+        )
+        self.chk_selected.setEnabled(bool(self._selected_indices))
+        self.chk_selected.setChecked(
+            0 < len(self._selected_indices) < len(subtitles)
+        )
+        language_form.addRow("", self.chk_selected)
+        language_layout.addLayout(language_form)
+        layout.addWidget(language_group)
+
+        test_group = QGroupBox("Test")
+        test_layout = QVBoxLayout(test_group)
+        self.btn_test = QPushButton("Test Translation")
+        test_layout.addWidget(self.btn_test)
+
+        self.test_preview = QPlainTextEdit()
+        self.test_preview.setReadOnly(True)
+        self.test_preview.setPlaceholderText("Test result appears here.")
+        self.test_preview.setFixedHeight(75)
+        test_layout.addWidget(self.test_preview)
+
+        self.lbl_test_status = QLabel("")
+        self.lbl_test_status.setWordWrap(True)
+        self.lbl_test_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        test_layout.addWidget(self.lbl_test_status)
+        layout.addWidget(test_group)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Translate")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self.edit_base_url.setText(str(self._config.get("base_url", "")))
+        self.combo_model.setEditText(str(self._config.get("model", "")))
+        saved_key = str(self._config.get("saved_api_key", "") or "")
+        if self._config.get("api_key_from_env"):
+            self.edit_api_key.setText("")
+            self.edit_api_key.setPlaceholderText("Using OPENAI_API_KEY from environment")
+        else:
+            self.edit_api_key.setText(saved_key)
+        self.chk_remember_key.setChecked(bool(self._config.get("remember_key")))
+        self.spin_temperature.setValue(float(self._config.get("temperature", 0.0)))
+        self.spin_batch_size.setValue(int(self._config.get("batch_size", 20)))
+        send_all = bool(self._config.get("send_all"))
+        self.chk_send_all.setChecked(send_all)
+        self.spin_batch_size.setEnabled(not send_all)
+
+        self.edit_base_url.textChanged.connect(self._update_engine_status)
+        self.combo_model.editTextChanged.connect(self._update_engine_status)
+        self.edit_api_key.textChanged.connect(self._update_engine_status)
+        self.btn_fetch_models.clicked.connect(self._fetch_models)
+        self.chk_send_all.toggled.connect(self._on_send_all_toggled)
+        self.btn_test.clicked.connect(self._test_translation)
+
+        self._update_engine_status()
+
+    def _build_language_combo(self, include_auto: bool, current: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if combo.lineEdit() is not None:
+            combo.lineEdit().setPlaceholderText("Select a language")
+
+        if include_auto:
+            combo.addItem("Auto-detect", "auto")
+        for code, label in COMMON_LANGUAGES:
+            if code:
+                combo.addItem(label, code)
+
+        target = (current or "").strip()
+        if not target:
+            if include_auto:
+                combo.setCurrentIndex(0)
+            else:
+                combo.setCurrentText("")
+            return combo
+
+        index = combo.findData(target.lower())
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        else:
+            combo.setCurrentText(target)
+        return combo
+
+    @staticmethod
+    def _combo_language_code(combo: QComboBox) -> str:
+        text = combo.currentText().strip()
+        if text.lower() in ("auto-detect", "auto"):
+            return "auto"
+        data = combo.currentData()
+        if data:
+            return str(data).strip().lower()
+        match = re.search(r"\(([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)\)$", text)
+        if match:
+            return match.group(1).lower()
+        return text.lower()
+
+    def _current_config(self) -> dict:
+        entered_key = self.edit_api_key.text().strip()
+        env_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        return {
+            "engine": TRANSLATE_ENGINE_OPENAI,
+            "base_url": self.edit_base_url.text().strip(),
+            "model": self.combo_model.currentText().strip(),
+            "api_key": entered_key or env_key,
+            "entered_api_key": entered_key,
+            "api_key_from_env": bool(not entered_key and env_key),
+            "remember_key": self.chk_remember_key.isChecked(),
+            "temperature": self.spin_temperature.value(),
+            "batch_size": self.spin_batch_size.value(),
+            "send_all": self.chk_send_all.isChecked(),
+        }
+
+    def _update_engine_status(self, *_args):
+        config = self._current_config()
+        error = OpenAITranslationEngine.validate_config(config)
+        if error:
+            text = error
+        else:
+            if config["api_key_from_env"]:
+                key_note = "API key loaded from OPENAI_API_KEY."
+            elif config["api_key"]:
+                key_note = "API key configured."
+            else:
+                key_note = "No API key set; local endpoints may not need one."
+            text = f"Ready. {key_note}"
+        self.lbl_engine_status.setText(text)
+
+    def _on_send_all_toggled(self, checked: bool):
+        self.spin_batch_size.setEnabled(not checked)
+
+    def _fetch_models(self):
+        if self._fetch_worker is not None and self._fetch_worker.isRunning():
+            return
+
+        base_url = self.edit_base_url.text().strip()
+        if not base_url:
+            self.lbl_engine_status.setText("Enter the API base URL first.")
+            return
+
+        config = self._current_config()
+        self.btn_fetch_models.setEnabled(False)
+        self.lbl_engine_status.setText("Fetching models...")
+
+        worker = FetchModelsWorker(base_url, config.get("api_key", ""), parent=self)
+        self._fetch_worker = worker
+
+        def on_ready(models: list):
+            current = self.combo_model.currentText().strip()
+            self.combo_model.blockSignals(True)
+            self.combo_model.clear()
+            self.combo_model.addItems(models)
+            if current:
+                self.combo_model.setEditText(current)
+            elif models:
+                self.combo_model.setCurrentIndex(0)
+            self.combo_model.blockSignals(False)
+
+            self._update_engine_status()
+            self.lbl_engine_status.setText(
+                f"Fetched {len(models)} model(s). {self.lbl_engine_status.text()}"
+            )
+
+        def on_failed(message: str):
+            self.lbl_engine_status.setText(message)
+
+        def on_finished():
+            if self._fetch_worker is worker:
+                self._fetch_worker = None
+            self.btn_fetch_models.setEnabled(True)
+
+        worker.models_ready.connect(on_ready)
+        worker.fetch_failed.connect(on_failed)
+        worker.finished.connect(on_finished)
+        worker.start()
+
+    def _target_indices(self) -> list[int]:
+        use_selected = self.chk_selected.isChecked() and bool(self._selected_indices)
+        return self._selected_indices if use_selected else list(range(len(self._subtitles)))
+
+    def _collect_pairs(self, indices: list[int] | None = None) -> list[tuple[int, str]]:
+        if indices is None:
+            indices = self._target_indices()
+        pairs: list[tuple[int, str]] = []
+        for idx in indices:
+            text = str(self._subtitles[idx].get("text", "")).strip()
+            if text:
+                pairs.append((idx, text))
+        return pairs
+
+    def _validate(self, require_lines: bool = True) -> str:
+        config = self._current_config()
+        error = OpenAITranslationEngine.validate_config(config)
+        if error:
+            return error
+
+        source = self._combo_language_code(self.combo_source)
+        target = self._combo_language_code(self.combo_target)
+        if not target:
+            return "Choose a target language."
+        if source != "auto" and source == target:
+            return "Source and target languages must be different."
+        if require_lines and not self._collect_pairs():
+            return "There are no non-empty subtitle lines to translate."
+        return ""
+
+    def _test_translation(self):
+        if self._test_worker is not None and self._test_worker.isRunning():
+            self.lbl_test_status.setText("A test translation is already running.")
+            return
+
+        error = self._validate()
+        if error:
+            QMessageBox.warning(self, "Translation Setup", error)
+            return
+
+        pairs = self._collect_pairs()
+        if not pairs:
+            self.lbl_test_status.setText("No non-empty subtitle lines to test.")
+            return
+
+        idx, text = pairs[0]
+        config = self._current_config()
+        source = self._combo_language_code(self.combo_source)
+        target = self._combo_language_code(self.combo_target)
+
+        self.btn_test.setEnabled(False)
+        self.lbl_test_status.setText("Testing translation...")
+        self.test_preview.setPlainText("")
+
+        worker = TranslationWorker([(idx, text)], source, target, config, parent=self)
+        self._test_worker = worker
+
+        def on_finished(results: dict, failures: list):
+            if results:
+                translated = next(iter(results.values()))
+                self.test_preview.setPlainText(f"{text}\n→\n{translated}")
+                self.lbl_test_status.setText("Test translation successful.")
+            elif failures:
+                self.lbl_test_status.setText(failures[0][1])
+            else:
+                self.lbl_test_status.setText("The engine returned no translation.")
+
+        def on_failed(message: str):
+            self.lbl_test_status.setText(message)
+
+        def on_worker_finished():
+            if self._test_worker is worker:
+                self._test_worker = None
+            self.btn_test.setEnabled(True)
+
+        worker.finished_ok.connect(on_finished)
+        worker.failed.connect(on_failed)
+        worker.finished.connect(on_worker_finished)
+        worker.start()
+
+    def accept(self):
+        error = self._validate()
+        if error:
+            QMessageBox.warning(self, "Translation Setup", error)
+            return
+
+        indices = self._target_indices()
+        pairs = self._collect_pairs(indices)
+        existing = [
+            idx for idx, _text in pairs
+            if str(self._subtitles[idx].get("translation", "")).strip()
+        ]
+
+        if existing:
+            box = QMessageBox(self)
+            box.setWindowTitle("Existing Translations")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(
+                f"{len(existing)} of {len(pairs)} targeted line(s) already have translations."
+            )
+            box.setInformativeText("Replace them all, or only fill lines without a translation?")
+            replace_btn = box.addButton("Replace All", QMessageBox.ButtonRole.AcceptRole)
+            fill_btn = box.addButton("Fill Empty Only", QMessageBox.ButtonRole.ActionRole)
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(fill_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is None or clicked is cancel_btn:
+                return
+            if clicked is fill_btn:
+                pairs = [
+                    (idx, text) for idx, text in pairs
+                    if not str(self._subtitles[idx].get("translation", "")).strip()
+                ]
+                if not pairs:
+                    QMessageBox.information(
+                        self,
+                        "Nothing to Translate",
+                        "Every targeted line already has a translation."
+                    )
+                    return
+
+        if not pairs:
+            QMessageBox.information(
+                self, "Nothing to Translate", "There are no non-empty lines to translate."
+            )
+            return
+
+        config = self._current_config()
+        source = self._combo_language_code(self.combo_source)
+        target = self._combo_language_code(self.combo_target)
+        save_translate_settings(config)
+
+        self._request_items = pairs
+        self._request_source = source
+        self._request_target = target
+        self._request_config = config
+        super().accept()
+
+    def get_request(self) -> tuple[list[tuple[int, str]], str, str, dict]:
+        return (
+            self._request_items,
+            self._request_source,
+            self._request_target,
+            self._request_config,
+        )
+
+    def done(self, result):
+        worker = self._test_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(30000)
+        self._test_worker = None
+
+        fetch_worker = self._fetch_worker
+        if fetch_worker is not None and fetch_worker.isRunning():
+            fetch_worker.cancel()
+            fetch_worker.wait(5000)
+        self._fetch_worker = None
         super().done(result)
 
 
@@ -4276,6 +5313,7 @@ class SubtitleEditor(QMainWindow):
         self._column_actions: list[QAction] = []
         self._export_worker: AudioExportWorker | None = None
         self._whisper_worker: WhisperWorker | None = None
+        self._translation_worker: TranslationWorker | None = None
 
         self._init_player()
         self.setWindowTitle(f"Subtitle Editor (PyQt6 + PyQtGraph + FFmpeg + {self._player_backend_name})")
@@ -4462,10 +5500,15 @@ class SubtitleEditor(QMainWindow):
         act_extend.setShortcut(QKeySequence("Ctrl+E"))
         act_extend.triggered.connect(self.open_extend_subtitles_dialog)
 
+        act_translate = QAction("Translate Subtitles...", self)
+        act_translate.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        act_translate.triggered.connect(self.translate_subtitles)
+
         tools_menu.addAction(act_whisper)
         tools_menu.addSeparator()
         tools_menu.addAction(act_offset)
         tools_menu.addAction(act_extend)
+        tools_menu.addAction(act_translate)
         tools_menu.addAction(act_merge_short)
 
         # --- Settings Menu ---
@@ -5116,6 +6159,9 @@ class SubtitleEditor(QMainWindow):
         if self._whisper_worker is not None and self._whisper_worker.isRunning():
             self._whisper_worker.cancel()
             self._whisper_worker.wait(3000)
+        if self._translation_worker is not None and self._translation_worker.isRunning():
+            self._translation_worker.cancel()
+            self._translation_worker.wait(5000)
         if hasattr(self.player, "shutdown"):
             self.player.shutdown()
         super().closeEvent(event)
@@ -5744,6 +6790,137 @@ class SubtitleEditor(QMainWindow):
 
         self._update_find_counter()
         self._on_position_changed(self.player.position())
+
+    def translate_subtitles(self):
+        if not self.subtitles:
+            QMessageBox.information(
+                self, "Translate Subtitles",
+                "Load or create subtitle lines first."
+            )
+            return
+        if self._translation_worker is not None and self._translation_worker.isRunning():
+            QMessageBox.information(
+                self, "Translation Running", "A translation is already in progress."
+            )
+            return
+
+        selected_rows = sorted({
+            index.row() for index in self.table.selectionModel().selectedRows()
+        })
+        dlg = TranslateSubtitlesDialog(
+            self.subtitles,
+            selected_rows,
+            self.source_lang or "",
+            self.translation_lang or "",
+            self
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        items, source, target, config = dlg.get_request()
+        if not items:
+            return
+
+        progress = QProgressDialog(
+            "Translating subtitles...", "Cancel", 0, len(items), self
+        )
+        progress.setWindowTitle("Translate Subtitles")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+
+        worker = TranslationWorker(items, source, target, config, parent=self)
+        self._translation_worker = worker
+
+        def close_progress():
+            progress.close()
+            self._translation_worker = None
+
+        def on_progress(done: int, total: int, message: str):
+            progress.setMaximum(total)
+            progress.setValue(done)
+            progress.setLabelText(message)
+
+        def on_finished(results: dict, failures: list):
+            close_progress()
+            self._apply_translation_results(results, target, source, failures)
+
+        def on_failed(message: str):
+            close_progress()
+            QMessageBox.warning(self, "Translation Failed", message)
+
+        def on_cancelled():
+            close_progress()
+
+        progress.canceled.connect(worker.cancel)
+        worker.progress.connect(on_progress)
+        worker.finished_ok.connect(on_finished)
+        worker.failed.connect(on_failed)
+        worker.cancelled.connect(on_cancelled)
+        worker.start()
+
+    def _apply_translation_results(
+        self,
+        results: dict,
+        target: str,
+        source: str,
+        failures: list
+    ):
+        applied = {
+            int(idx): str(text)
+            for idx, text in results.items()
+            if 0 <= int(idx) < len(self.subtitles)
+        }
+
+        if applied:
+            self._push_undo_snapshot()
+            self._updating_ui = True
+            try:
+                for idx, text in applied.items():
+                    self.subtitles[idx]["translation"] = text
+                    item = self.table.item(idx, 3)
+                    if item is not None:
+                        item.setText(text)
+            finally:
+                self._updating_ui = False
+
+            if source and source != "auto" and not self.source_lang:
+                self.source_lang = source
+            self.translation_lang = target
+            self._update_language_menu_label()
+
+            if not self._column_actions[3].isChecked():
+                self._column_actions[3].setChecked(True)
+            elif self.act_word_wrap.isChecked():
+                self.table.resizeRowsToContents()
+
+            self._update_find_counter()
+            self._on_position_changed(self.player.position())
+
+        if failures:
+            details = []
+            for idx, message in failures[:8]:
+                first_line = str(message).strip().splitlines()[0] if str(message).strip() else "Unknown error"
+                details.append(f"Line {idx + 1}: {first_line[:300]}")
+            if len(failures) > 8:
+                details.append(f"...and {len(failures) - 8} more failure(s).")
+            QMessageBox.warning(
+                self,
+                "Translation Partially Failed",
+                f"Translated {len(applied)} line(s).\n\n" + "\n".join(details)
+            )
+        elif applied:
+            QMessageBox.information(
+                self,
+                "Translation Complete",
+                f"Translated {len(applied)} line(s) to {target}."
+            )
+        else:
+            QMessageBox.warning(
+                self, "Translation Failed", "No lines were translated."
+            )
 
     def generate_subtitles_with_whisper(self):
         if self._whisper_worker is not None and self._whisper_worker.isRunning():
