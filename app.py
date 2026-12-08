@@ -10,6 +10,7 @@ import functools
 import hashlib
 import shutil
 import tempfile
+import wave
 import platform
 import subprocess
 import urllib.request
@@ -59,6 +60,11 @@ except ImportError:
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
 ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+VIDEO_EXPORT_FORMATS = {"mp4", "mkv", "webm"}
+DEFAULT_VIDEO_WIDTH = 1280
+DEFAULT_VIDEO_HEIGHT = 720
+DEFAULT_VIDEO_FPS = 30
 
 DEFAULT_ROW_BG = QBrush()
 DEFAULT_ROW_FG = QBrush()
@@ -1240,9 +1246,9 @@ def apply_table_theme(table: QTableWidget):
     """)
 
 
-# --- Background Audio Export Worker (QThread) ---
+# --- Background Media Export Worker (QThread) ---
 
-class AudioExportWorker(QThread):
+class MediaExportWorker(QThread):
     progress_updated = pyqtSignal(int, int, str)  # current, total, status_message
     export_finished = pyqtSignal(str)             # summary message
     export_failed = pyqtSignal(str)               # error message
@@ -1279,15 +1285,17 @@ class AudioExportWorker(QThread):
         tts_locale = self.options["tts_locale"]
         tts_voice = self.options["tts_voice"]
         tts_config = self.options.get("tts_config") or tts_settings_snapshot()
+        burn_subtitles = bool(self.options.get("burn_subtitles", True))
 
         needs_orig = "orig" in sequence
         needs_trans = "trans" in sequence
+        is_video = ext in VIDEO_EXPORT_FORMATS
 
         codec_args = {
             "wav": ["-c:a", "pcm_s16le"],
             "mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
             "m4a": ["-c:a", "aac", "-b:a", "192k"],
-        }[ext]
+        }.get(ext, ["-c:a", "aac", "-b:a", "192k"])
 
         items: list[dict] = []
         for sub in self.subtitles:
@@ -1311,6 +1319,7 @@ class AudioExportWorker(QThread):
                 "start": start,
                 "end": end,
                 "has_orig": has_valid_orig,
+                "text": str(sub.get("text", "")).strip(),
                 "translation": tr_text,
                 "tts_wav": None,
             })
@@ -1322,12 +1331,18 @@ class AudioExportWorker(QThread):
         total_steps = len(items) * (2 if needs_trans else 1)
         if needs_orig:
             total_steps += 1
+        if is_video:
+            total_steps += len(items)
         if mode == "concat":
             total_steps += 1
         step = 0
         tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
+        video_info = None
 
         try:
+            if is_video:
+                video_info = self._probe_video_info()
+
             source_audio_path = ""
             if needs_orig:
                 step += 1
@@ -1414,78 +1429,194 @@ class AudioExportWorker(QThread):
                     if self._cancelled:
                         self.export_cancelled.emit()
                         return
-                    step += 1
-                    self.progress_updated.emit(
-                        step, total_steps, f"Rendering clip ({idx}/{len(items)})..."
-                    )
 
                     filename = f"{idx:04d}_{item['start']:.2f}-{item['end']:.2f}.{ext}"
                     out_file = os.path.join(self.target_path, filename)
-                    self._render_single_line_file(
-                        item, sequence, leading_silence_sec, seg_pause_sec,
-                        codec_args, out_file,
-                        source_audio_path or self.media_path
-                    )
+
+                    if is_video:
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering audio for line {idx}/{len(items)}..."
+                        )
+                        audio_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.wav"
+                        )
+                        self._render_single_line_file(
+                            item,
+                            sequence,
+                            leading_silence_sec,
+                            seg_pause_sec,
+                            ["-c:a", "pcm_s16le"],
+                            audio_path,
+                            source_audio_path or self.media_path
+                        )
+                        if not os.path.isfile(audio_path):
+                            continue
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering video for line {idx}/{len(items)}..."
+                        )
+                        self._render_video_segment(
+                            item, audio_path, out_file, ext,
+                            video_info, burn_subtitles,
+                            tmp_dir, idx
+                        )
+                    else:
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering clip ({idx}/{len(items)})..."
+                        )
+                        self._render_single_line_file(
+                            item, sequence, leading_silence_sec, seg_pause_sec,
+                            codec_args, out_file,
+                            source_audio_path or self.media_path
+                        )
                     exported_count += 1
 
                 self.export_finished.emit(
-                    f"Exported {exported_count} audio clip(s) to:\n{self.target_path}"
+                    f"Exported {exported_count} media clip(s) to:\n{self.target_path}"
                 )
             else:
-                segments: list[str] = []
+                if is_video:
+                    segments: list[str] = []
 
-                if leading_silence_sec > 0:
-                    lead_path = os.path.join(tmp_dir, "leading_silence.wav")
-                    self._write_silence_wav(lead_path, leading_silence_sec)
-                    segments.append(lead_path)
+                    if leading_silence_sec > 0:
+                        lead_path = os.path.join(
+                            tmp_dir, f"leading_silence.{ext}"
+                        )
+                        self._render_black_video(
+                            lead_path, leading_silence_sec,
+                            video_info, ext, tmp_dir
+                        )
+                        segments.append(lead_path)
 
-                for row_idx, item in enumerate(items, start=1):
+                    for row_idx, item in enumerate(items, start=1):
+                        if self._cancelled:
+                            self.export_cancelled.emit()
+                            return
+
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering audio for line {row_idx}/{len(items)}..."
+                        )
+                        audio_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}.wav"
+                        )
+                        self._render_single_line_file(
+                            item,
+                            sequence,
+                            0.0,
+                            seg_pause_sec,
+                            ["-c:a", "pcm_s16le"],
+                            audio_path,
+                            source_audio_path or self.media_path
+                        )
+                        if not os.path.isfile(audio_path):
+                            continue
+
+                        duration = self._wav_duration(audio_path)
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering video for line {row_idx}/{len(items)}..."
+                        )
+                        segment_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}.{ext}"
+                        )
+                        self._render_video_segment(
+                            item, audio_path, segment_path, ext,
+                            video_info, burn_subtitles,
+                            tmp_dir, row_idx
+                        )
+                        segments.append(segment_path)
+
+                        if row_idx < len(items) and line_pause_sec > 0:
+                            pause_path = os.path.join(
+                                tmp_dir, f"line_{row_idx:05d}_pause.{ext}"
+                            )
+                            self._render_black_video(
+                                pause_path, line_pause_sec,
+                                video_info, ext, tmp_dir
+                            )
+                            segments.append(pause_path)
+
                     if self._cancelled:
                         self.export_cancelled.emit()
                         return
-                    step += 1
-                    self.progress_updated.emit(
-                        step, total_steps,
-                        f"Rendering line {row_idx}/{len(items)}..."
-                    )
-                    segment_path = os.path.join(
-                        tmp_dir, f"line_{row_idx:05d}.wav"
-                    )
-                    self._render_single_line_file(
-                        item,
-                        sequence,
-                        0.0,
-                        seg_pause_sec,
-                        ["-c:a", "pcm_s16le"],
-                        segment_path,
-                        source_audio_path or self.media_path
-                    )
-                    if not os.path.isfile(segment_path):
-                        continue
-                    segments.append(segment_path)
-
-                    if row_idx < len(items) and line_pause_sec > 0:
-                        pause_path = os.path.join(
-                            tmp_dir, f"line_{row_idx:05d}_pause.wav"
+                    if not segments:
+                        self.export_failed.emit(
+                            "No media segments were generated for concatenation."
                         )
-                        self._write_silence_wav(pause_path, line_pause_sec)
-                        segments.append(pause_path)
+                        return
 
-                if self._cancelled:
-                    self.export_cancelled.emit()
-                    return
-                if not segments:
-                    self.export_failed.emit(
-                        "No audio segments were generated for concatenation."
+                    self.progress_updated.emit(
+                        total_steps, total_steps,
+                        "Concatenating all lines with FFmpeg..."
                     )
-                    return
+                    self._concat_media_segments(
+                        segments, ext, self.target_path, tmp_dir
+                    )
+                else:
+                    segments = []
 
-                self.progress_updated.emit(
-                    total_steps, total_steps, "Concatenating all lines with FFmpeg..."
-                )
-                self._concat_wav_segments(
-                    segments, codec_args, self.target_path, tmp_dir
-                )
+                    if leading_silence_sec > 0:
+                        lead_path = os.path.join(tmp_dir, "leading_silence.wav")
+                        self._write_silence_wav(lead_path, leading_silence_sec)
+                        segments.append(lead_path)
+
+                    for row_idx, item in enumerate(items, start=1):
+                        if self._cancelled:
+                            self.export_cancelled.emit()
+                            return
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering line {row_idx}/{len(items)}..."
+                        )
+                        segment_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}.wav"
+                        )
+                        self._render_single_line_file(
+                            item,
+                            sequence,
+                            0.0,
+                            seg_pause_sec,
+                            ["-c:a", "pcm_s16le"],
+                            segment_path,
+                            source_audio_path or self.media_path
+                        )
+                        if not os.path.isfile(segment_path):
+                            continue
+                        segments.append(segment_path)
+
+                        if row_idx < len(items) and line_pause_sec > 0:
+                            pause_path = os.path.join(
+                                tmp_dir, f"line_{row_idx:05d}_pause.wav"
+                            )
+                            self._write_silence_wav(pause_path, line_pause_sec)
+                            segments.append(pause_path)
+
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
+                    if not segments:
+                        self.export_failed.emit(
+                            "No audio segments were generated for concatenation."
+                        )
+                        return
+
+                    self.progress_updated.emit(
+                        total_steps, total_steps,
+                        "Concatenating all lines with FFmpeg..."
+                    )
+                    self._concat_wav_segments(
+                        segments, codec_args, self.target_path, tmp_dir
+                    )
+
                 if self._cancelled:
                     self.export_cancelled.emit()
                     return
@@ -1502,6 +1633,284 @@ class AudioExportWorker(QThread):
             self.export_failed.emit(str(e))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _probe_video_info(self) -> dict | None:
+        if not self.media_path or not os.path.isfile(self.media_path):
+            return None
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,avg_frame_rate",
+            "-of", "json",
+            self.media_path,
+        ]
+        try:
+            output = subprocess.check_output(
+                cmd, text=True, stderr=subprocess.DEVNULL
+            )
+            data = json.loads(output)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+        streams = data.get("streams") if isinstance(data, dict) else None
+        if not streams:
+            return None
+        stream = streams[0]
+        try:
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+        except (TypeError, ValueError):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+
+        width -= width % 2
+        height -= height % 2
+        fps = DEFAULT_VIDEO_FPS
+        rate = str(stream.get("avg_frame_rate") or "")
+        if "/" in rate:
+            try:
+                numerator, denominator = rate.split("/", 1)
+                if int(denominator) > 0:
+                    candidate = int(numerator) / int(denominator)
+                    if 1.0 <= candidate <= 120.0:
+                        fps = candidate
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        return {"width": width, "height": height, "fps": fps}
+
+    @staticmethod
+    def _wav_duration(path: str) -> float:
+        with wave.open(path, "rb") as handle:
+            frame_rate = handle.getframerate()
+            if frame_rate <= 0:
+                return 0.0
+            return handle.getnframes() / float(frame_rate)
+
+    @staticmethod
+    def _video_codec_args(ext: str) -> list[str]:
+        if ext == "webm":
+            return [
+                "-c:v", "libvpx-vp9",
+                "-crf", "32",
+                "-b:v", "0",
+                "-deadline", "realtime",
+                "-cpu-used", "4",
+                "-row-mt", "1",
+                "-c:a", "libopus",
+                "-b:a", "160k",
+            ]
+        args = [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+        ]
+        if ext == "mp4":
+            args.extend(["-movflags", "+faststart"])
+        return args
+
+    @staticmethod
+    def _write_burn_srt(item: dict, duration: float, tmp_dir: str, tag: int) -> str:
+        original = re.sub(r"\s+", " ", str(item.get("text", ""))).strip()
+        translation = re.sub(
+            r"\s+", " ", str(item.get("translation", ""))
+        ).strip()
+        lines = [line for line in (original, translation) if line]
+        if not lines:
+            return ""
+
+        path = os.path.join(tmp_dir, f"burn_{tag:05d}.srt")
+        end_time = format_srt_time(max(0.05, duration))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("1\n")
+            handle.write(f"00:00:00,000 --> {end_time}\n")
+            handle.write("\n".join(lines))
+            handle.write("\n")
+        return path
+
+    def _render_video_segment(
+        self,
+        item: dict,
+        audio_path: str,
+        out_file: str,
+        ext: str,
+        video_info: dict | None,
+        burn_subtitles: bool,
+        tmp_dir: str,
+        tag: int
+    ):
+        duration = self._wav_duration(audio_path)
+        if duration <= 0.01:
+            raise RuntimeError("The generated audio segment is empty.")
+
+        width = int((video_info or {}).get("width") or DEFAULT_VIDEO_WIDTH)
+        height = int((video_info or {}).get("height") or DEFAULT_VIDEO_HEIGHT)
+        fps = float((video_info or {}).get("fps") or DEFAULT_VIDEO_FPS)
+        width = max(2, width - (width % 2))
+        height = max(2, height - (height % 2))
+
+        def build_command(use_source: bool) -> list[str]:
+            filters: list[str] = ["setpts=PTS-STARTPTS", f"fps={fps:g}"]
+            if use_source and video_info:
+                filters.extend([
+                    f"scale={width}:{height}",
+                    "format=yuv420p",
+                ])
+                clip_start = max(0.0, float(item["start"]))
+                clip_end = max(clip_start + 0.001, float(item["end"]))
+                clip_duration = clip_end - clip_start
+                if duration > clip_duration:
+                    filters.append(
+                        "tpad=stop_mode=clone:"
+                        f"stop_duration={duration - clip_duration + 0.1:.3f}"
+                    )
+                filters.append(f"trim=duration={duration:.3f}")
+                filters.append("setpts=PTS-STARTPTS")
+                inputs = [
+                    "-ss", f"{clip_start:.3f}",
+                    "-t", f"{clip_duration:.3f}",
+                    "-i", os.path.abspath(self.media_path),
+                ]
+            else:
+                inputs = [
+                    "-f", "lavfi",
+                    "-i",
+                    f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
+                ]
+                filters = [f"fps={fps:g}", "format=yuv420p"]
+
+            srt_path = ""
+            if burn_subtitles:
+                srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
+            if srt_path:
+                font_size = max(18, int(height / 28))
+                margin = max(20, int(height * 0.04))
+                style = (
+                    "FontName=DejaVu Sans,"
+                    f"FontSize={font_size},"
+                    "PrimaryColour=&H00FFFFFF,"
+                    "OutlineColour=&H00000000,"
+                    "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
+                    f"MarginV={margin}"
+                )
+                filters.append(
+                    f"subtitles={os.path.basename(srt_path)}:force_style='{style}'"
+                )
+
+            return [
+                "ffmpeg", "-y", "-v", "error",
+                *inputs,
+                "-i", audio_path,
+                "-filter_complex", f"[0:v]{','.join(filters)}[v]",
+                "-map", "[v]",
+                "-map", "1:a",
+                *self._video_codec_args(ext),
+                "-shortest",
+                out_file,
+            ]
+
+        use_source = bool(video_info and self.media_path and os.path.isfile(self.media_path))
+        try:
+            subprocess.run(
+                build_command(use_source),
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError:
+            if not use_source:
+                raise
+            subprocess.run(
+                build_command(False),
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+    def _render_black_video(
+        self,
+        out_file: str,
+        duration: float,
+        video_info: dict | None,
+        ext: str,
+        tmp_dir: str
+    ):
+        width = int((video_info or {}).get("width") or DEFAULT_VIDEO_WIDTH)
+        height = int((video_info or {}).get("height") or DEFAULT_VIDEO_HEIGHT)
+        fps = float((video_info or {}).get("fps") or DEFAULT_VIDEO_FPS)
+        width = max(2, width - (width % 2))
+        height = max(2, height - (height % 2))
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi",
+            "-i", f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
+            "-f", "lavfi",
+            "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{duration:.3f}",
+            "-vf", f"fps={fps:g},format=yuv420p",
+            *self._video_codec_args(ext),
+            out_file,
+        ]
+        subprocess.run(
+            cmd,
+            check=True,
+            cwd=tmp_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    def _concat_media_segments(
+        self,
+        segment_paths: list[str],
+        ext: str,
+        out_file: str,
+        tmp_dir: str
+    ):
+        list_path = os.path.join(tmp_dir, "concat_media.txt")
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for segment in segment_paths:
+                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
+                handle.write(f"file '{safe_path}'\n")
+
+        copy_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "concat", "-safe", "0",
+            "-i", list_path,
+            "-c", "copy",
+            out_file,
+        ]
+        try:
+            subprocess.run(
+                copy_cmd,
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return
+        except subprocess.CalledProcessError:
+            pass
+
+        reencode_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "concat", "-safe", "0",
+            "-i", list_path,
+            *self._video_codec_args(ext),
+            out_file,
+        ]
+        subprocess.run(
+            reencode_cmd,
+            check=True,
+            cwd=tmp_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
     def _extract_source_audio(self, tmp_dir: str) -> str:
         out_path = os.path.join(tmp_dir, "source_audio.wav")
@@ -1669,9 +2078,9 @@ class AudioExportWorker(QThread):
         subprocess.run(cmd, check=True)
 
 
-# --- Export Audio Clips Options Dialog ---
+# --- Export Media Clips Options Dialog ---
 
-class ExportAudioClipsDialog(QDialog):
+class ExportMediaClipsDialog(QDialog):
     MODES = [
         ("Single concatenated file", "concat"),
         ("Separate files (one per line)", "separate"),
@@ -1686,6 +2095,9 @@ class ExportAudioClipsDialog(QDialog):
         ("WAV (PCM 16-bit, lossless)", "wav"),
         ("MP3 (192 kbps)", "mp3"),
         ("M4A / AAC (192 kbps)", "m4a"),
+        ("MP4 Video (H.264 / AAC)", "mp4"),
+        ("MKV Video (H.264 / AAC)", "mkv"),
+        ("WebM Video (VP9 / Opus)", "webm"),
     ]
 
     def __init__(
@@ -1696,8 +2108,8 @@ class ExportAudioClipsDialog(QDialog):
         parent=None
     ):
         super().__init__(parent)
-        self.setWindowTitle("Export Audio Clips")
-        self.resize(480, 340)
+        self.setWindowTitle("Export Media Clips")
+        self.resize(500, 390)
         self._line_count = line_count
         self._translation_locale = translation_locale
 
@@ -1749,6 +2161,12 @@ class ExportAudioClipsDialog(QDialog):
         self.spin_padding.setValue(200)
         self.spin_padding.setSuffix(" ms")
 
+        self.chk_burn_subtitles = QCheckBox("Burn subtitles into video")
+        self.chk_burn_subtitles.setChecked(True)
+        self.chk_burn_subtitles.setToolTip(
+            "Burn original and translated subtitles into video exports."
+        )
+
         voice_row = QWidget()
         voice_layout = QHBoxLayout(voice_row)
         voice_layout.setContentsMargins(0, 0, 0, 0)
@@ -1763,8 +2181,9 @@ class ExportAudioClipsDialog(QDialog):
         form.addRow("Leading Silence:", self.spin_leading_silence)
         form.addRow("Between-Segment Pause:", self.spin_seg_pause)
         form.addRow("Between-Line Pause:", self.spin_line_pause)
-        form.addRow("Audio Format:", self.combo_format)
+        form.addRow("Media Format:", self.combo_format)
         form.addRow("Original Trim Padding:", self.spin_padding)
+        form.addRow("", self.chk_burn_subtitles)
 
         self.info_label = QLabel("")
         self.info_label.setWordWrap(True)
@@ -1791,6 +2210,7 @@ class ExportAudioClipsDialog(QDialog):
         self.combo_sequence.currentIndexChanged.connect(self._update_state)
         self.combo_format.currentIndexChanged.connect(self._update_state)
         self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
+        self.chk_burn_subtitles.toggled.connect(self._update_state)
         self.spin_leading_silence.valueChanged.connect(self._update_state)
         self.spin_seg_pause.valueChanged.connect(self._update_state)
         self.spin_line_pause.valueChanged.connect(self._update_state)
@@ -1869,12 +2289,13 @@ class ExportAudioClipsDialog(QDialog):
             f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
         )
 
-    def _update_state(self):
+    def _update_state(self, *_args):
         mode = str(self.combo_mode.currentData())
         tokens: list[str] = self.combo_sequence.currentData()
         ext = str(self.combo_format.currentData())
 
         is_concat = mode == "concat"
+        is_video = ext in VIDEO_EXPORT_FORMATS
         uses_tts = "trans" in tokens
         uses_orig = "orig" in tokens
         uses_seg_pause = "pause" in tokens
@@ -1883,6 +2304,7 @@ class ExportAudioClipsDialog(QDialog):
         self.spin_seg_pause.setEnabled(uses_seg_pause)
         self.spin_line_pause.setEnabled(is_concat)
         self.spin_padding.setEnabled(uses_orig)
+        self.chk_burn_subtitles.setEnabled(is_video)
 
         ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         pattern_preview = " → ".join(
@@ -1893,17 +2315,24 @@ class ExportAudioClipsDialog(QDialog):
         )
         lead_ms = self.spin_leading_silence.value()
         lead_note = f"{lead_ms}ms leading silence + " if lead_ms > 0 else ""
+        video_note = (
+            " with burned subtitles"
+            if is_video and self.chk_burn_subtitles.isChecked()
+            else ""
+        )
 
         if is_concat:
             lp = self.spin_line_pause.value()
             lp_note = f" (+ {lp}ms between lines)" if lp > 0 else ""
             self.info_label.setText(
-                f"{lead_note}[{pattern_preview}]{lp_note} → single .{ext} file ({self._line_count} lines)."
+                f"{lead_note}[{pattern_preview}]{lp_note} → single .{ext} file "
+                f"({self._line_count} lines){video_note}."
             )
             ok_btn.setText("Choose File & Export")
         else:
             self.info_label.setText(
-                f"Per file: {lead_note}{pattern_preview} → {self._line_count} separate .{ext} files."
+                f"Per file: {lead_note}{pattern_preview} → {self._line_count} "
+                f"separate .{ext} files{video_note}."
             )
             ok_btn.setText("Choose Folder & Export")
 
@@ -1919,6 +2348,7 @@ class ExportAudioClipsDialog(QDialog):
             "tts_locale": self._translation_locale,
             "tts_voice": str(self.combo_voice.currentData() or ""),
             "tts_config": tts_settings_snapshot(),
+            "burn_subtitles": self.chk_burn_subtitles.isChecked(),
         }
 
 
@@ -5997,7 +6427,7 @@ class SubtitleEditor(QMainWindow):
         self._redo_stack: list[list[dict]] = []
         self._drag_start_snapshot: list[dict] | None = None
         self._column_actions: list[QAction] = []
-        self._export_worker: AudioExportWorker | None = None
+        self._export_worker: MediaExportWorker | None = None
         self._whisper_worker: WhisperWorker | None = None
         self._translation_worker: TranslationWorker | None = None
 
@@ -6077,8 +6507,8 @@ class SubtitleEditor(QMainWindow):
         act_save_json.setShortcut(QKeySequence("Ctrl+Shift+S"))
         act_save_json.triggered.connect(self.save_json)
 
-        act_export_audio = QAction("Export Audio Clips...", self)
-        act_export_audio.triggered.connect(self.export_audio_clips)
+        act_export_media = QAction("Export Media Clips...", self)
+        act_export_media.triggered.connect(self.export_media_clips)
 
         file_menu.addAction(act_open_srt)
         file_menu.addAction(act_open_translation)
@@ -6088,7 +6518,7 @@ class SubtitleEditor(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(act_save_srt)
         file_menu.addAction(act_save_json)
-        file_menu.addAction(act_export_audio)
+        file_menu.addAction(act_export_media)
 
         # --- Edit Menu ---
         edit_menu = self.menuBar().addMenu("&Edit")
@@ -7825,17 +8255,17 @@ class SubtitleEditor(QMainWindow):
                 )
             )
 
-    def export_audio_clips(self):
+    def export_media_clips(self):
         if not self.subtitles:
             QMessageBox.information(
                 self,
                 "No Subtitles",
-                "Import or create at least one subtitle line before exporting audio clips."
+                "Import or create at least one subtitle line before exporting media clips."
             )
             return
 
         has_translations = any(s.get("translation", "").strip() for s in self.subtitles)
-        dlg = ExportAudioClipsDialog(
+        dlg = ExportMediaClipsDialog(
             line_count=len(self.subtitles),
             has_translations=has_translations,
             translation_locale=self.translation_locale,
@@ -7920,18 +8350,20 @@ class SubtitleEditor(QMainWindow):
                 return
 
         ext = options["ext"]
+        is_video = ext in VIDEO_EXPORT_FORMATS
         if options["mode"] == "concat":
             base_stem = (
                 os.path.splitext(os.path.basename(self.media_path))[0]
                 if self.media_path else "subtitles"
             )
-            default_name = f"{base_stem}_audio.{ext}"
+            default_name = f"{base_stem}_media.{ext}"
+            file_label = "Video File" if is_video else "Audio File"
             target_path, _ = QFileDialog.getSaveFileName(
-                self, "Save Concatenated Audio", default_name, f"Audio File (*.{ext})"
+                self, "Save Concatenated Media", default_name, f"{file_label} (*.{ext})"
             )
         else:
             target_path = QFileDialog.getExistingDirectory(
-                self, "Select Output Folder for Audio Clips"
+                self, "Select Output Folder for Media Clips"
             )
 
         if not target_path:
@@ -7939,12 +8371,12 @@ class SubtitleEditor(QMainWindow):
 
         sorted_subs = sorted(copy.deepcopy(self.subtitles), key=lambda s: s["start"])
 
-        progress = QProgressDialog("Preparing audio export...", "Cancel", 0, len(sorted_subs), self)
-        progress.setWindowTitle("Export Audio Clips")
+        progress = QProgressDialog("Preparing media export...", "Cancel", 0, len(sorted_subs), self)
+        progress.setWindowTitle("Export Media Clips")
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
 
-        self._export_worker = AudioExportWorker(
+        self._export_worker = MediaExportWorker(
             media_path=self.media_path,
             subtitles=sorted_subs,
             duration_sec=self._duration_sec,
