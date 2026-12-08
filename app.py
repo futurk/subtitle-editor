@@ -6,6 +6,7 @@ import copy
 import time
 import bisect
 import locale
+import functools
 import hashlib
 import shutil
 import tempfile
@@ -45,6 +46,15 @@ except (ImportError, OSError):
     mpv = None
     HAS_MPV = False
 
+try:
+    from babel import Locale as BabelLocale
+    from babel.localedata import locale_identifiers as babel_locale_identifiers
+    HAS_BABEL = True
+except ImportError:
+    BabelLocale = None
+    babel_locale_identifiers = None
+    HAS_BABEL = False
+
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma", ".opus"}
@@ -53,22 +63,67 @@ ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 DEFAULT_ROW_BG = QBrush()
 DEFAULT_ROW_FG = QBrush()
 
-COMMON_LANGUAGES: list[tuple[str, str]] = [
-    ("", "Not set"),
-    ("en", "English (en)"),
-    ("tr", "Turkish (tr)"),
-    ("es", "Spanish (es)"),
-    ("fr", "French (fr)"),
-    ("de", "German (de)"),
-    ("it", "Italian (it)"),
-    ("pt", "Portuguese (pt)"),
-    ("ru", "Russian (ru)"),
-    ("ar", "Arabic (ar)"),
-    ("ja", "Japanese (ja)"),
-    ("ko", "Korean (ko)"),
-    ("zh", "Chinese (zh)"),
-]
-KNOWN_LANG_CODES = {code for code, _ in COMMON_LANGUAGES if code}
+@functools.lru_cache(maxsize=1)
+def locale_presets() -> tuple[tuple[str, str], ...]:
+    """Returns CLDR locales with a region or script, sorted by display name."""
+    if not HAS_BABEL:
+        return ()
+
+    rows: dict[str, str] = {}
+    for identifier in babel_locale_identifiers():
+        try:
+            parsed = BabelLocale.parse(identifier)
+        except Exception:
+            continue
+        if parsed.language in ("und", "root") or parsed.variant:
+            continue
+        if not (parsed.territory or parsed.script):
+            continue
+        if parsed.territory == "ZZ":
+            continue
+        tag = str(parsed).replace("_", "-")
+        display = parsed.get_display_name("en") or tag
+        rows[tag] = display
+
+    return tuple(sorted(rows.items(), key=lambda item: (item[1].lower(), item[0])))
+
+
+def parse_locale_tag(code: str):
+    if not HAS_BABEL:
+        return None
+    normalized = str(code or "").strip().replace("-", "_")
+    if not normalized:
+        return None
+    try:
+        return BabelLocale.parse(normalized)
+    except Exception:
+        return None
+
+
+def is_proper_locale(code: str) -> bool:
+    """A stored locale must identify a region or script, not only a language."""
+    parsed = parse_locale_tag(code)
+    if parsed is not None:
+        return bool(
+            parsed.language not in ("und", "root")
+            and not parsed.variant
+            and (parsed.territory or parsed.script)
+        )
+    match = re.fullmatch(
+        r"[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))",
+        str(code or "").strip(),
+    )
+    return bool(match)
+
+
+def normalize_locale_tag(code: str) -> str:
+    """Canonical BCP 47 tag for a proper locale, or an empty string."""
+    if not is_proper_locale(code):
+        return ""
+    parsed = parse_locale_tag(code)
+    if parsed is not None:
+        return str(parsed).replace("_", "-")
+    return str(code).strip()
 
 
 def is_dark_theme() -> bool:
@@ -106,12 +161,16 @@ def get_theme_colors() -> dict:
 
 # --- TTS Backend Configuration ---
 
-TTS_BACKEND_AUTO = "auto"
+TTS_BACKEND_SYSTEM = "system"
 TTS_BACKEND_PIPER = "piper"
 PIPER_SPEED_DEFAULT = 1.0
 PIPER_NOISE_SCALE_DEFAULT = 0.667
 PIPER_NOISE_W_DEFAULT = 0.333
 PIPER_SENTENCE_SILENCE_DEFAULT = 0.0
+
+
+def normalize_locale_key(code: str) -> str:
+    return str(code or "").strip().lower().replace("-", "_")
 
 
 def default_piper_voices_dir() -> str:
@@ -141,8 +200,140 @@ def system_tts_available() -> bool:
     if system == "Darwin":
         return bool(shutil.which("say"))
     if system == "Windows":
-        return True
+        return bool(shutil.which("powershell") or shutil.which("pwsh"))
     return bool(shutil.which("espeak-ng") or shutil.which("espeak"))
+
+
+def find_system_voices() -> list[dict]:
+    """Enumerates installed OS voices for the current platform."""
+    system = platform.system()
+    voices: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(name: str, locale_code: str, label: str, gender: str = "", age: str = ""):
+        name = name.strip()
+        locale_code = locale_code.strip()
+        if not name or not locale_code:
+            return
+        key = (name, locale_code.lower())
+        if key in seen:
+            return
+        seen.add(key)
+        voices.append({
+            "name": name,
+            "locale": locale_code,
+            "label": label,
+            "gender": gender,
+            "age": age,
+        })
+
+    try:
+        if system == "Darwin" and shutil.which("say"):
+            out = subprocess.check_output(
+                ["say", "-v", "?"], text=True, stderr=subprocess.DEVNULL
+            )
+            for line in out.splitlines():
+                match = re.match(
+                    r"^(.+?)\s+([a-zA-Z]{2,3}[_-][a-zA-Z0-9]+)\s+#", line
+                )
+                if match:
+                    name = match.group(1).strip()
+                    locale_code = match.group(2).strip()
+                    add(name, locale_code, f"{name} ({locale_code})")
+        elif system == "Windows":
+            shell = shutil.which("powershell") or shutil.which("pwsh")
+            ps_cmd = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.GetInstalledVoices() | Where-Object {$_.Enabled} | ForEach-Object { "
+                "$v = $_.VoiceInfo; Write-Output ($v.Name + '|' + $v.Culture.Name + '|' + "
+                "$v.Gender.ToString() + '|' + $v.Age.ToString()) }"
+            )
+            if not shell:
+                return []
+            out = subprocess.check_output(
+                [shell, "-NoProfile", "-Command", ps_cmd],
+                text=True,
+                stderr=subprocess.DEVNULL
+            )
+            for line in out.splitlines():
+                parts = [part.strip() for part in line.split("|")]
+                if len(parts) >= 2 and parts[0] and parts[1]:
+                    name, culture = parts[0], parts[1]
+                    gender = parts[2] if len(parts) > 2 else ""
+                    age = parts[3] if len(parts) > 3 else ""
+                    tags = [culture]
+                    if gender:
+                        tags.append(gender)
+                    add(name, culture, f"{name} ({', '.join(tags)})", gender, age)
+        else:
+            espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+            if espeak_bin:
+                out = subprocess.check_output(
+                    [espeak_bin, "--voices"], text=True, stderr=subprocess.DEVNULL
+                )
+                for line in out.splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        locale_code = parts[1]
+                        voice_name = parts[3]
+                        add(locale_code, locale_code, f"{voice_name} ({locale_code})")
+    except Exception:
+        pass
+
+    voices.sort(key=lambda voice: (voice["locale"].lower(), voice["name"].lower()))
+    return voices
+
+
+def suggest_locale_mappings(voices: list[dict]) -> dict[str, str]:
+    """Builds editable exact-locale suggestions from a voice list."""
+    suggestions: dict[str, str] = {}
+    for voice in voices:
+        name = str(voice.get("name", "")).strip()
+        locale_key = str(voice.get("locale", "")).strip()
+        if not name or not is_proper_locale(locale_key):
+            continue
+        suggestions.setdefault(normalize_locale_key(locale_key), name)
+    return suggestions
+
+
+def resolve_mapped_voice(
+    locale_code: str,
+    mapping: dict[str, str],
+    voice_names: set[str]
+) -> str:
+    key = normalize_locale_key(locale_code)
+    if not key:
+        return ""
+
+    if key in mapping:
+        voice = str(mapping.get(key, "")).strip()
+        return voice if voice in voice_names else ""
+    return ""
+
+
+def _load_locale_map(settings: QSettings, key: str) -> dict[str, str]:
+    raw = settings.value(key, "")
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+    else:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, str] = {}
+    for locale_key, voice in data.items():
+        if not is_proper_locale(str(locale_key)):
+            continue
+        normalized = normalize_locale_key(str(locale_key))
+        voice_name = str(voice or "").strip()
+        if normalized and voice_name:
+            result[normalized] = voice_name
+    return result
 
 
 def piper_model_info(model_path: str) -> dict:
@@ -223,16 +414,16 @@ def find_piper_voices(voices_dir: str) -> list[dict]:
 
         parts = name.split("-")
         if len(parts) >= 3:
-            locale = parts[0]
+            locale_code = parts[0]
             quality = parts[-1]
             person = "-".join(parts[1:-1])
         else:
-            locale = ""
+            locale_code = ""
             quality = ""
             person = name
 
         person_label = person.replace("_", " ").replace("-", " ").title()
-        tags = [locale, quality, gender]
+        tags = [locale_code, quality, gender]
         label = person_label
         if any(tags):
             label = f"{person_label} ({', '.join(tag for tag in tags if tag)})"
@@ -243,7 +434,7 @@ def find_piper_voices(voices_dir: str) -> list[dict]:
             "path": path,
             "json_path": json_path,
             "label": label,
-            "locale": locale,
+            "locale": locale_code,
             "quality": quality,
             "gender": gender,
             "num_speakers": model_info["num_speakers"],
@@ -266,20 +457,14 @@ def tts_settings_snapshot() -> dict:
         str(settings.value("tts/piper_voices_dir", "") or "").strip()
         or default_piper_voices_dir()
     )
-    voices = find_piper_voices(voices_dir)
 
     saved_backend = str(settings.value("tts/backend", "") or "").strip().lower()
-    if saved_backend not in (TTS_BACKEND_AUTO, TTS_BACKEND_PIPER):
+    if saved_backend not in (TTS_BACKEND_SYSTEM, TTS_BACKEND_PIPER):
         saved_backend = (
-            TTS_BACKEND_PIPER
-            if piper_binary and not system_tts_available()
-            else TTS_BACKEND_AUTO
+            TTS_BACKEND_SYSTEM if system_tts_available() else TTS_BACKEND_PIPER
         )
-
-    saved_voice = str(settings.value("tts/piper_voice", "") or "").strip()
-    voice_names = {voice["name"] for voice in voices}
-    if saved_voice not in voice_names:
-        saved_voice = voices[0]["name"] if voices else ""
+        if saved_backend == TTS_BACKEND_PIPER and not piper_binary:
+            saved_backend = TTS_BACKEND_SYSTEM
 
     def read_float(key: str, default: float, minimum: float, maximum: float) -> float:
         try:
@@ -295,19 +480,12 @@ def tts_settings_snapshot() -> dict:
             value = default
         return min(maximum, max(minimum, value))
 
-    speaker = read_int("tts/piper_speaker", 0, 0, 999)
-    if voices:
-        selected = next((voice for voice in voices if voice["name"] == saved_voice), None)
-        if selected is not None:
-            speaker = min(speaker, max(0, selected["num_speakers"] - 1))
-
     return {
         "backend": saved_backend,
         "piper_binary": piper_binary,
         "piper_voices_dir": voices_dir,
-        "piper_voice": saved_voice,
         "piper_speed": read_float("tts/piper_speed", PIPER_SPEED_DEFAULT, 0.25, 4.0),
-        "piper_speaker": speaker,
+        "piper_speaker": read_int("tts/piper_speaker", 0, 0, 999),
         "piper_noise_scale": read_float(
             "tts/piper_noise_scale", PIPER_NOISE_SCALE_DEFAULT, 0.0, 1.0
         ),
@@ -315,15 +493,16 @@ def tts_settings_snapshot() -> dict:
         "piper_sentence_silence": read_float(
             "tts/piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT, 0.0, 10.0
         ),
+        "system_locale_map": _load_locale_map(settings, "tts/system_locale_map"),
+        "piper_locale_map": _load_locale_map(settings, "tts/piper_locale_map"),
     }
 
 
 def save_tts_settings(config: dict):
     settings = _app_settings()
-    settings.setValue("tts/backend", config.get("backend", TTS_BACKEND_AUTO))
+    settings.setValue("tts/backend", config.get("backend", TTS_BACKEND_SYSTEM))
     settings.setValue("tts/piper_binary", config.get("piper_binary", ""))
     settings.setValue("tts/piper_voices_dir", config.get("piper_voices_dir", ""))
-    settings.setValue("tts/piper_voice", config.get("piper_voice", ""))
     settings.setValue("tts/piper_speed", config.get("piper_speed", PIPER_SPEED_DEFAULT))
     settings.setValue("tts/piper_speaker", config.get("piper_speaker", 0))
     settings.setValue(
@@ -334,6 +513,16 @@ def save_tts_settings(config: dict):
         "tts/piper_sentence_silence",
         config.get("piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT),
     )
+    settings.setValue(
+        "tts/system_locale_map",
+        json.dumps(config.get("system_locale_map", {}), ensure_ascii=False, sort_keys=True)
+    )
+    settings.setValue(
+        "tts/piper_locale_map",
+        json.dumps(config.get("piper_locale_map", {}), ensure_ascii=False, sort_keys=True)
+    )
+    settings.remove("tts/piper_voice")
+    settings.remove("tts/system_voice")
     settings.sync()
 
 
@@ -352,114 +541,15 @@ class OfflineTTSEngine:
                 for voice in find_piper_voices(config.get("piper_voices_dir", ""))
             ]
 
-        system = platform.system()
-        voices: list[tuple[str, str]] = []
-
-        try:
-            if system == "Darwin" and shutil.which("say"):
-                out = subprocess.check_output(["say", "-v", "?"], text=True, stderr=subprocess.DEVNULL)
-                for line in out.splitlines():
-                    m = re.match(r"^(.+?)\s+([a-zA-Z]{2,3}[_-][a-zA-Z0-9]+)\s+#", line)
-                    if m:
-                        name = m.group(1).strip()
-                        locale = m.group(2).strip()
-                        voices.append((name, f"{name} ({locale})"))
-            elif system == "Windows":
-                ps_cmd = (
-                    "Add-Type -AssemblyName System.Speech; "
-                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    "$s.GetInstalledVoices() | Where-Object {$_.Enabled} | ForEach-Object { "
-                    "$v = $_.VoiceInfo; Write-Output ($v.Name + '|' + $v.Culture.Name) }"
-                )
-                out = subprocess.check_output(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    text=True,
-                    stderr=subprocess.DEVNULL
-                )
-                for line in out.splitlines():
-                    if "|" in line:
-                        name, culture = line.strip().split("|", 1)
-                        voices.append((name, f"{name} ({culture})"))
-            else:
-                espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
-                if espeak_bin:
-                    out = subprocess.check_output(
-                        [espeak_bin, "--voices"], text=True, stderr=subprocess.DEVNULL
-                    )
-                    for line in out.splitlines()[1:]:
-                        parts = line.split()
-                        if len(parts) >= 4:
-                            lang_code = parts[1]
-                            voice_name = parts[3]
-                            voices.append((lang_code, f"{voice_name} ({lang_code})"))
-        except Exception:
-            pass
-
-        return voices
-
-    @classmethod
-    def resolve_voice_for_language(cls, lang_code: str, voices: list[tuple[str, str]]) -> str:
-        if not lang_code or not voices:
-            return ""
-        target = lang_code.strip().lower().replace("_", "-")
-        primary = target.split("-")[0]
-
-        candidates: list[tuple[int, str]] = []
-        for voice_id, label in voices:
-            low_label = label.lower().replace("_", "-")
-            low_id = voice_id.lower()
-
-            exact_match = (f"({target})" in low_label) or (low_id == target)
-            prefix_match = (
-                bool(re.search(rf"\({re.escape(primary)}(?:-[a-z0-9]+)?\)", low_label))
-                or (low_id.split("-")[0] == primary)
-            )
-            if not (exact_match or prefix_match):
-                continue
-
-            # Score higher for Premium/Enhanced neural voices and exact locale matches;
-            # penalize novelty/legacy voices like Fred, Zarvox, Albert, etc.
-            score = 10 if exact_match else 5
-            if "(premium)" in low_id:
-                score += 20
-            elif "(enhanced)" in low_id:
-                score += 15
-            elif any(bad in low_id for bad in ("fred", "albert", "bad news", "bahh", "bells", "boing", "bubbles", "cellos", "deranged", "good news", "hysterical", "junior", "kathy", "organ", "princess", "ralph", "superstar", "trinoids", "whisper", "wobble", "zarvox")):
-                score -= 50
-
-            candidates.append((score, voice_id))
-
-        if not candidates:
-            return ""
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        return candidates[0][1]
-
-    @staticmethod
-    def resolve_piper_voice(lang_code: str, voices: list[dict]) -> str:
-        if not lang_code or not voices:
-            return ""
-        target = lang_code.strip().lower().replace("-", "_")
-        primary = target.split("_")[0]
-
-        exact = [
-            voice for voice in voices
-            if voice.get("locale", "").lower() == target
+        return [
+            (voice["name"], voice["label"])
+            for voice in find_system_voices()
         ]
-        if exact:
-            return exact[0]["name"]
-
-        prefix = [
-            voice for voice in voices
-            if voice.get("locale", "").lower().split("_")[0] == primary
-        ]
-        if prefix:
-            return prefix[0]["name"]
-        return ""
 
     @classmethod
     def _resolve_piper_voice(
         cls,
-        lang_code: str,
+        locale_code: str,
         voice_id: str,
         config: dict
     ) -> tuple[str, str, str, int]:
@@ -473,19 +563,17 @@ class OfflineTTSEngine:
             )
 
         voices = find_piper_voices(config.get("piper_voices_dir", ""))
+        voice_names = {item["name"] for item in voices}
 
         chosen = voice_id.strip()
-        if chosen in ("", "__system__"):
-            chosen = cls.resolve_piper_voice(lang_code, voices)
+        if chosen in ("", "__mapped__"):
+            mapping = config.get("piper_locale_map") or {}
+            chosen = resolve_mapped_voice(locale_code, mapping, voice_names)
             if not chosen:
-                chosen = str(config.get("piper_voice") or "").strip()
-        if not chosen and voices:
-            chosen = voices[0]["name"]
-        if not chosen:
-            raise RuntimeError(
-                "No Piper voice selected.\n\n"
-                "Choose a voice in Settings > TTS or install a Piper model."
-            )
+                raise RuntimeError(
+                    f"No Piper voice mapped for locale {locale_code or '(unset)'}.\n\n"
+                    "Add a locale-to-voice mapping in Settings > TTS."
+                )
 
         voice = next((item for item in voices if item["name"] == chosen), None)
         if voice is not None:
@@ -538,12 +626,12 @@ class OfflineTTSEngine:
         cls,
         clean_text: str,
         raw_wav_path: str,
-        lang_code: str,
+        locale_code: str,
         voice_id: str,
         config: dict
     ):
         binary, model_path, json_path, max_speaker = cls._resolve_piper_voice(
-            lang_code, voice_id, config
+            locale_code, voice_id, config
         )
 
         cmd = [binary, "-m", model_path, "-f", raw_wav_path]
@@ -577,7 +665,7 @@ class OfflineTTSEngine:
         cls,
         texts: list[str],
         out_dir: str,
-        lang_code: str = "",
+        locale_code: str = "",
         voice_id: str = "",
         config: dict | None = None,
         normalize: bool = True,
@@ -601,7 +689,7 @@ class OfflineTTSEngine:
             for idx, text in enumerate(clean_texts, start=1):
                 out_path = os.path.join(out_dir, f"tts_{idx:05d}.wav")
                 cls.synthesize_to_wav(
-                    text, out_path, lang_code=lang_code,
+                    text, out_path, locale_code=locale_code,
                     voice_id=voice_id, config=config, normalize=normalize
                 )
                 paths.append(out_path)
@@ -610,7 +698,7 @@ class OfflineTTSEngine:
             return paths
 
         binary, model_path, json_path, max_speaker = cls._resolve_piper_voice(
-            lang_code, voice_id, config
+            locale_code, voice_id, config
         )
         input_path = os.path.join(out_dir, "piper_input.txt")
         with open(input_path, "w", encoding="utf-8") as handle:
@@ -706,7 +794,7 @@ class OfflineTTSEngine:
         cls,
         text: str,
         out_wav_path: str,
-        lang_code: str = "",
+        locale_code: str = "",
         voice_id: str = "",
         config: dict | None = None,
         normalize: bool = True
@@ -725,39 +813,48 @@ class OfflineTTSEngine:
 
         system = platform.system()
         chosen_voice = voice_id.strip()
-        if (
-            not use_piper
-            and not chosen_voice
-            and lang_code
-            and chosen_voice != "__system__"
-        ):
-            chosen_voice = cls.resolve_voice_for_language(
-                lang_code, cls.list_voices(config)
-            )
+        if not use_piper:
+            voices = find_system_voices()
+            voice_names = {item["name"] for item in voices}
+            if chosen_voice in ("", "__mapped__"):
+                mapping = config.get("system_locale_map") or {}
+                chosen_voice = resolve_mapped_voice(
+                    locale_code, mapping, voice_names
+                )
+                if not chosen_voice:
+                    raise RuntimeError(
+                        f"No system voice mapped for locale {locale_code or '(unset)'}.\n\n"
+                        "Add a locale-to-voice mapping in Settings > TTS."
+                    )
+            elif chosen_voice not in voice_names:
+                raise RuntimeError(
+                    f"System voice not found: {chosen_voice}\n\n"
+                    "Refresh the voice list in Settings > TTS."
+                )
 
         raw_temp = out_wav_path + ".raw_tts.wav"
 
         try:
             if use_piper:
                 cls._synthesize_with_piper(
-                    clean_text, raw_temp, lang_code, voice_id, config
+                    clean_text, raw_temp, locale_code, voice_id, config
                 )
             elif system == "Darwin":
                 if not shutil.which("say"):
                     raise RuntimeError("macOS 'say' command not found.")
                 cmd = ["say", "-o", raw_temp, "--data-format=LEI16@22050"]
-                if chosen_voice and chosen_voice != "__system__":
-                    cmd.extend(["-v", chosen_voice])
+                cmd.extend(["-v", chosen_voice])
                 cmd.append(clean_text)
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
             elif system == "Windows":
+                shell = shutil.which("powershell") or shutil.which("pwsh")
+                if not shell:
+                    raise RuntimeError("PowerShell is required for Windows TTS.")
                 ps_script = (
                     "Add-Type -AssemblyName System.Speech; "
                     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    "if ($env:TTS_VOICE -ne '' -and $env:TTS_VOICE -ne '__system__') { "
-                    "  try { $s.SelectVoice($env:TTS_VOICE) } catch {} "
-                    "}; "
+                    "$s.SelectVoice($env:TTS_VOICE); "
                     "$s.SetOutputToWaveFile($env:TTS_OUT); "
                     "$s.Speak($env:TTS_TEXT); "
                     "$s.Dispose();"
@@ -767,7 +864,7 @@ class OfflineTTSEngine:
                 env["TTS_OUT"] = raw_temp
                 env["TTS_TEXT"] = clean_text
                 subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_script],
+                    [shell, "-NoProfile", "-Command", ps_script],
                     check=True,
                     env=env,
                     stdout=subprocess.DEVNULL,
@@ -780,10 +877,7 @@ class OfflineTTSEngine:
                         "No system TTS engine found.\n\n"
                         "Install 'espeak-ng' (or 'espeak'), or select Piper in Settings > TTS."
                     )
-                cmd = [espeak_bin, "-w", raw_temp]
-                voice_arg = "" if chosen_voice == "__system__" else (chosen_voice or lang_code.strip())
-                if voice_arg:
-                    cmd.extend(["-v", voice_arg])
+                cmd = [espeak_bin, "-w", raw_temp, "-v", chosen_voice]
                 cmd.append(clean_text)
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -969,17 +1063,15 @@ def normalize_generated_subtitles(subtitles: list[dict]) -> list[dict]:
 
 # --- Time, SRT & JSON Helpers ---
 
-def detect_language_from_filename(filepath: str) -> str:
-    """Extracts trailing language tags such as 'clip.en.srt' or 'movie_tr.srt' -> 'en' / 'tr'."""
+def detect_locale_from_filename(filepath: str) -> str:
+    """Extracts a proper trailing locale, e.g. 'clip.de-DE.srt' -> 'de-DE'."""
     stem = os.path.splitext(os.path.basename(filepath))[0]
-    match = re.search(r"[._-]([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)$", stem)
+    match = re.search(
+        r"[._-]([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){1,3})$", stem
+    )
     if not match:
         return ""
-    candidate = match.group(1)
-    primary = candidate.split("-")[0].lower()
-    if primary in KNOWN_LANG_CODES:
-        return candidate.lower() if "-" not in candidate else f"{primary}-{candidate.split('-')[1].upper()}"
-    return ""
+    return normalize_locale_tag(match.group(1))
 
 
 def format_srt_time(seconds: float) -> str:
@@ -1039,13 +1131,17 @@ def parse_srt(content: str) -> list[dict]:
 
 def parse_json_subtitles(content: str) -> tuple[list[dict], dict[str, str]]:
     data = json.loads(content)
-    metadata = {"source_language": "", "translation_language": ""}
+    metadata = {"source_locale": "", "translation_locale": ""}
 
     if isinstance(data, dict):
         raw_meta = data.get("metadata", {})
         if isinstance(raw_meta, dict):
-            metadata["source_language"] = str(raw_meta.get("source_language", "")).strip()
-            metadata["translation_language"] = str(raw_meta.get("translation_language", "")).strip()
+            metadata["source_locale"] = normalize_locale_tag(
+                str(raw_meta.get("source_locale", ""))
+            )
+            metadata["translation_locale"] = normalize_locale_tag(
+                str(raw_meta.get("translation_locale", ""))
+            )
         items = data.get("subtitles", [])
     else:
         items = data
@@ -1073,8 +1169,8 @@ def dump_srt(subtitles: list[dict], field: str = "text") -> str:
 
 def dump_json(
     subtitles: list[dict],
-    source_language: str = "",
-    translation_language: str = ""
+    source_locale: str = "",
+    translation_locale: str = ""
 ) -> str:
     records = []
     for idx, sub in enumerate(subtitles, start=1):
@@ -1091,8 +1187,8 @@ def dump_json(
 
     payload = {
         "metadata": {
-            "source_language": source_language.strip(),
-            "translation_language": translation_language.strip()
+            "source_locale": normalize_locale_tag(source_locale),
+            "translation_locale": normalize_locale_tag(translation_locale)
         },
         "subtitles": records
     }
@@ -1180,7 +1276,7 @@ class AudioExportWorker(QThread):
         padding_sec = self.options["padding_ms"] / 1000.0
         seg_pause_sec = self.options["seg_pause_ms"] / 1000.0
         line_pause_sec = self.options["line_pause_ms"] / 1000.0
-        tts_lang = self.options["tts_lang"]
+        tts_locale = self.options["tts_locale"]
         tts_voice = self.options["tts_voice"]
         tts_config = self.options.get("tts_config") or tts_settings_snapshot()
 
@@ -1261,7 +1357,7 @@ class AudioExportWorker(QThread):
                         wav_paths = OfflineTTSEngine.synthesize_many_to_wav(
                             [item["translation"] for item in tts_items],
                             os.path.join(tmp_dir, "tts"),
-                            lang_code=tts_lang,
+                            locale_code=tts_locale,
                             voice_id=tts_voice,
                             config=tts_config,
                             normalize=False,
@@ -1297,7 +1393,7 @@ class AudioExportWorker(QThread):
                                 OfflineTTSEngine.synthesize_to_wav(
                                     text=item["translation"],
                                     out_wav_path=wav_path,
-                                    lang_code=tts_lang,
+                                    locale_code=tts_locale,
                                     voice_id=tts_voice,
                                     config=tts_config,
                                     normalize=False
@@ -1596,14 +1692,14 @@ class ExportAudioClipsDialog(QDialog):
         self,
         line_count: int,
         has_translations: bool,
-        translation_lang: str = "",
+        translation_locale: str = "",
         parent=None
     ):
         super().__init__(parent)
         self.setWindowTitle("Export Audio Clips")
         self.resize(480, 340)
         self._line_count = line_count
-        self._translation_lang = translation_lang
+        self._translation_locale = translation_locale
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -1674,6 +1770,12 @@ class ExportAudioClipsDialog(QDialog):
         self.info_label.setWordWrap(True)
         self.info_label.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
 
+        self.lbl_voice_status = QLabel("")
+        self.lbl_voice_status.setWordWrap(True)
+        self.lbl_voice_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -1681,64 +1783,91 @@ class ExportAudioClipsDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
 
         layout.addLayout(form)
+        layout.addWidget(self.lbl_voice_status)
         layout.addWidget(self.info_label)
         layout.addWidget(self.buttons)
 
         self.combo_mode.currentIndexChanged.connect(self._update_state)
         self.combo_sequence.currentIndexChanged.connect(self._update_state)
         self.combo_format.currentIndexChanged.connect(self._update_state)
+        self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
         self.spin_leading_silence.valueChanged.connect(self._update_state)
         self.spin_seg_pause.valueChanged.connect(self._update_state)
         self.spin_line_pause.valueChanged.connect(self._update_state)
 
         self._update_state()
+        self._update_voice_status()
 
     def _populate_voice_combo(self):
         previous = self.combo_voice.currentData()
         config = tts_settings_snapshot()
         self._tts_config = config
 
-        auto_label = (
-            f"Auto (best match for '{self._translation_lang}')"
-            if self._translation_lang
-            else "Auto (best match for the language)"
-        )
+        if self._translation_locale:
+            mapping_label = f"Locale mapping ({self._translation_locale})"
+        else:
+            mapping_label = "Locale mapping (target locale)"
 
         self.combo_voice.blockSignals(True)
         self.combo_voice.clear()
-        self.combo_voice.addItem(auto_label, "")
+        self.combo_voice.addItem(mapping_label, "__mapped__")
 
-        if config.get("backend") == TTS_BACKEND_PIPER:
-            for voice_id, voice_label in OfflineTTSEngine.list_voices(config):
-                self.combo_voice.addItem(voice_label, voice_id)
+        for voice_id, voice_label in OfflineTTSEngine.list_voices(config):
+            self.combo_voice.addItem(voice_label, voice_id)
 
-            preferred = previous if previous not in (None, "", "__system__") else ""
-            if not preferred:
-                preferred = str(config.get("piper_voice") or "")
-            index = self.combo_voice.findData(preferred)
-            if index < 0 and self.combo_voice.count() > 1:
-                index = 1
+        if previous not in (None, "", "__mapped__"):
+            index = self.combo_voice.findData(previous)
             if index >= 0:
                 self.combo_voice.setCurrentIndex(index)
-        else:
-            self.combo_voice.addItem(
-                "OS System Default Voice (exact Terminal 'say' default)", "__system__"
-            )
-            for voice_id, voice_label in OfflineTTSEngine.list_voices(config):
-                self.combo_voice.addItem(voice_label, voice_id)
-
-            if previous is not None:
-                index = self.combo_voice.findData(previous)
-                if index >= 0:
-                    self.combo_voice.setCurrentIndex(index)
-
         self.combo_voice.blockSignals(False)
+        self._update_voice_status()
 
     def _configure_tts(self):
         dlg = TTSSettingsDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._populate_voice_combo()
             self._update_state()
+
+    def _update_voice_status(self, *_args):
+        if not hasattr(self, "lbl_voice_status"):
+            return
+        config = tts_settings_snapshot()
+        voices = OfflineTTSEngine.list_voices(config)
+        labels = {voice_id: label for voice_id, label in voices}
+        names = set(labels.keys())
+        selected = str(self.combo_voice.currentData() or "")
+
+        if selected == "__mapped__":
+            locale = self._translation_locale
+            if not locale:
+                text = (
+                    "Target locale is not set. Set it via File > Set Locales "
+                    "before exporting TTS audio."
+                )
+            elif not is_proper_locale(locale):
+                text = (
+                    "Target locale must include a region or script "
+                    "(for example en-US or tr-TR)."
+                )
+            else:
+                mapping = config.get(f"{config['backend']}_locale_map", {})
+                resolved = resolve_mapped_voice(locale, mapping, names)
+                if resolved:
+                    text = f"Resolved voice: {labels.get(resolved, resolved)}"
+                else:
+                    text = (
+                        f"No voice mapped for '{locale}'. "
+                        "Add a mapping in Settings > TTS."
+                    )
+        elif selected:
+            text = f"Voice: {labels.get(selected, selected)}"
+        else:
+            text = "Select a voice."
+
+        self.lbl_voice_status.setText(text)
+        self.lbl_voice_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
 
     def _update_state(self):
         mode = str(self.combo_mode.currentData())
@@ -1787,7 +1916,7 @@ class ExportAudioClipsDialog(QDialog):
             "padding_ms": self.spin_padding.value(),
             "seg_pause_ms": self.spin_seg_pause.value(),
             "line_pause_ms": self.spin_line_pause.value(),
-            "tts_lang": self._translation_lang,
+            "tts_locale": self._translation_locale,
             "tts_voice": str(self.combo_voice.currentData() or ""),
             "tts_config": tts_settings_snapshot(),
         }
@@ -1828,8 +1957,8 @@ class TTSPreviewWorker(QThread):
             OfflineTTSEngine.synthesize_to_wav(
                 text=self.text,
                 out_wav_path=path,
-                lang_code="",
-                voice_id=str(self.config.get("piper_voice") or ""),
+                locale_code=str(self.config.get("preview_locale") or ""),
+                voice_id=str(self.config.get("preview_voice") or ""),
                 config=self.config,
             )
             if self._cancelled:
@@ -1846,9 +1975,27 @@ class TTSSettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("TTS Settings")
-        self.resize(700, 700)
+        self.resize(820, 860)
 
         self._config = tts_settings_snapshot()
+        self._maps: dict[str, dict[str, str]] = {
+            TTS_BACKEND_SYSTEM: dict(self._config.get("system_locale_map", {})),
+            TTS_BACKEND_PIPER: dict(self._config.get("piper_locale_map", {})),
+        }
+        self._suggested: dict[str, set[str]] = {
+            TTS_BACKEND_SYSTEM: set(),
+            TTS_BACKEND_PIPER: set(),
+        }
+        self._voices: dict[str, list[dict]] = {
+            TTS_BACKEND_SYSTEM: find_system_voices(),
+            TTS_BACKEND_PIPER: find_piper_voices(
+                str(self._config.get("piper_voices_dir", "") or "")
+            ),
+        }
+        for backend in (TTS_BACKEND_SYSTEM, TTS_BACKEND_PIPER):
+            if not self._maps[backend]:
+                self._seed_mappings(backend)
+
         self._preview_worker: TTSPreviewWorker | None = None
         self._preview_path = ""
 
@@ -1864,13 +2011,27 @@ class TTSSettingsDialog(QDialog):
         backend_form = QFormLayout()
         backend_form.setSpacing(8)
         self.combo_backend = QComboBox()
-        self.combo_backend.addItem("Auto (system default)", TTS_BACKEND_AUTO)
+        self.combo_backend.addItem("System voices", TTS_BACKEND_SYSTEM)
         self.combo_backend.addItem("Piper (local)", TTS_BACKEND_PIPER)
         backend_form.addRow("TTS Backend:", self.combo_backend)
         layout.addLayout(backend_form)
 
-        piper_group = QGroupBox("Piper")
-        piper_layout = QVBoxLayout(piper_group)
+        # --- System voices ---
+        self.system_group = QGroupBox("System Voices")
+        system_layout = QVBoxLayout(self.system_group)
+        self.lbl_system_status = QLabel("")
+        self.lbl_system_status.setWordWrap(True)
+        self.lbl_system_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        self.btn_refresh_system_voices = QPushButton("Refresh System Voices")
+        system_layout.addWidget(self.lbl_system_status)
+        system_layout.addWidget(self.btn_refresh_system_voices)
+        layout.addWidget(self.system_group)
+
+        # --- Piper ---
+        self.piper_group = QGroupBox("Piper")
+        piper_layout = QVBoxLayout(self.piper_group)
         piper_layout.setSpacing(8)
 
         piper_form = QFormLayout()
@@ -1904,19 +2065,6 @@ class TTSSettingsDialog(QDialog):
         voices_layout.addWidget(self.btn_refresh_voices)
         piper_form.addRow("Voices Folder:", voices_row)
 
-        self.combo_piper_voice = QComboBox()
-        self.combo_piper_voice.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToContents
-        )
-        piper_form.addRow("Voice:", self.combo_piper_voice)
-
-        self.lbl_voice_info = QLabel("")
-        self.lbl_voice_info.setWordWrap(True)
-        self.lbl_voice_info.setStyleSheet(
-            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
-        )
-        piper_form.addRow("", self.lbl_voice_info)
-
         self.spin_speed = QDoubleSpinBox()
         self.spin_speed.setRange(0.25, 4.0)
         self.spin_speed.setDecimals(2)
@@ -1948,8 +2096,63 @@ class TTSSettingsDialog(QDialog):
         piper_form.addRow("Sentence Silence:", self.spin_sentence_silence)
 
         piper_layout.addLayout(piper_form)
-        layout.addWidget(piper_group)
+        layout.addWidget(self.piper_group)
 
+        # --- Locale mappings ---
+        mapping_group = QGroupBox("Locale → Voice Mappings")
+        mapping_layout = QVBoxLayout(mapping_group)
+        mapping_layout.setSpacing(8)
+
+        self.map_table = QTableWidget(0, 3)
+        self.map_table.setHorizontalHeaderLabels(["Locale", "Voice", "Status"])
+        for col in (0, 1, 2):
+            self.map_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        self.map_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.map_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.map_table.setMinimumHeight(130)
+        apply_table_theme(self.map_table)
+        mapping_layout.addWidget(self.map_table)
+
+        mapping_form = QFormLayout()
+        mapping_form.setSpacing(8)
+        self.combo_map_locale = QComboBox()
+        self.combo_map_locale.setEditable(True)
+        self.combo_map_locale.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.combo_map_locale.lineEdit() is not None:
+            self.combo_map_locale.lineEdit().setPlaceholderText(
+                "e.g. en-US, de-DE, tr-TR"
+            )
+        for code, label in locale_presets():
+            self.combo_map_locale.addItem(label, code)
+        self.combo_map_voice = QComboBox()
+        self.combo_map_voice.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        mapping_form.addRow("Locale:", self.combo_map_locale)
+        mapping_form.addRow("Voice:", self.combo_map_voice)
+        mapping_layout.addLayout(mapping_form)
+
+        mapping_buttons = QHBoxLayout()
+        self.btn_add_mapping = QPushButton("Add / Update")
+        self.btn_remove_mapping = QPushButton("Remove Selected")
+        self.btn_autofill_mappings = QPushButton("Auto-fill Mappings")
+        mapping_buttons.addWidget(self.btn_add_mapping)
+        mapping_buttons.addWidget(self.btn_remove_mapping)
+        mapping_buttons.addWidget(self.btn_autofill_mappings)
+        mapping_buttons.addStretch()
+        mapping_layout.addLayout(mapping_buttons)
+
+        self.lbl_mapping_status = QLabel("")
+        self.lbl_mapping_status.setWordWrap(True)
+        self.lbl_mapping_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        mapping_layout.addWidget(self.lbl_mapping_status)
+        layout.addWidget(mapping_group)
+
+        # --- Test ---
         test_group = QGroupBox("Test")
         test_layout = QVBoxLayout(test_group)
         test_layout.setSpacing(8)
@@ -1959,7 +2162,7 @@ class TTSSettingsDialog(QDialog):
         self.edit_test_text.setPlainText(
             "Hello! This is a text-to-speech preview from Subtitle Editor."
         )
-        self.edit_test_text.setFixedHeight(90)
+        self.edit_test_text.setFixedHeight(80)
         test_layout.addWidget(self.edit_test_text)
 
         test_buttons = QHBoxLayout()
@@ -1996,7 +2199,12 @@ class TTSSettingsDialog(QDialog):
         self.btn_browse_piper.clicked.connect(self._browse_piper_binary)
         self.btn_browse_voices_dir.clicked.connect(self._browse_voices_dir)
         self.btn_refresh_voices.clicked.connect(self._refresh_voices)
-        self.combo_piper_voice.currentIndexChanged.connect(self._update_voice_info)
+        self.btn_refresh_system_voices.clicked.connect(self._refresh_voices)
+        self.btn_add_mapping.clicked.connect(self._add_mapping)
+        self.btn_remove_mapping.clicked.connect(self._remove_mapping)
+        self.btn_autofill_mappings.clicked.connect(self._autofill_mappings)
+        self.combo_map_voice.currentIndexChanged.connect(self._update_voice_info)
+        self.map_table.itemSelectionChanged.connect(self._on_map_selection)
         self.btn_play_preview.clicked.connect(self._play_preview)
         self.btn_stop_preview.clicked.connect(self._stop_preview)
         self.btn_save_preview.clicked.connect(self._save_preview)
@@ -2004,8 +2212,32 @@ class TTSSettingsDialog(QDialog):
         self._update_binary_status()
         self._on_backend_changed()
 
+    @staticmethod
+    def _combo_locale_value(combo: QComboBox) -> str:
+        index = combo.currentIndex()
+        text = combo.currentText().strip()
+        if index >= 0 and text == combo.itemText(index).strip():
+            data = combo.itemData(index)
+            if data:
+                return normalize_locale_key(str(data))
+        return normalize_locale_key(text)
+
+    def _active_backend(self) -> str:
+        return str(self.combo_backend.currentData())
+
+    def _voice_names(self, backend: str) -> set[str]:
+        return {voice["name"] for voice in self._voices.get(backend, [])}
+
+    def _voice_label(self, backend: str, name: str) -> str:
+        for voice in self._voices.get(backend, []):
+            if voice["name"] == name:
+                return str(voice.get("label", name))
+        return f"{name} (missing)"
+
     def _load_config(self, config: dict):
-        backend_index = self.combo_backend.findData(config.get("backend", TTS_BACKEND_AUTO))
+        backend_index = self.combo_backend.findData(
+            config.get("backend", TTS_BACKEND_SYSTEM)
+        )
         if backend_index >= 0:
             self.combo_backend.setCurrentIndex(backend_index)
 
@@ -2021,18 +2253,13 @@ class TTSSettingsDialog(QDialog):
         self.spin_sentence_silence.setValue(
             float(config.get("piper_sentence_silence", PIPER_SENTENCE_SILENCE_DEFAULT))
         )
-        self._refresh_voices(str(config.get("piper_voice", "") or ""))
         self.spin_speaker.setValue(int(config.get("piper_speaker", 0) or 0))
 
     def _on_backend_changed(self, *_args):
-        backend = str(self.combo_backend.currentData())
-        if backend == TTS_BACKEND_AUTO and not system_tts_available():
-            self.lbl_test_status.setText(
-                "The Auto backend has no system TTS engine on this machine. "
-                "Select Piper, or install espeak-ng."
-            )
-        elif self.lbl_test_status.text().startswith("The Auto backend"):
-            self.lbl_test_status.setText("Ready.")
+        backend = self._active_backend()
+        self.piper_group.setVisible(backend == TTS_BACKEND_PIPER)
+        self.system_group.setVisible(backend == TTS_BACKEND_SYSTEM)
+        self._refresh_voices()
 
     def _resolved_piper_binary(self) -> str:
         binary = self.edit_piper_binary.text().strip()
@@ -2074,81 +2301,184 @@ class TTSSettingsDialog(QDialog):
     def _on_voices_dir_changed(self):
         self._refresh_voices()
 
-    def _refresh_voices(self, select_name: str = ""):
-        if not isinstance(select_name, str):
-            select_name = ""
-        current = select_name or str(self.combo_piper_voice.currentData() or "")
-        voices = find_piper_voices(self.edit_voices_dir.text().strip())
-
-        self.combo_piper_voice.blockSignals(True)
-        self.combo_piper_voice.clear()
-        if voices:
-            for voice in voices:
-                self.combo_piper_voice.addItem(voice["label"], voice["name"])
-            index = self.combo_piper_voice.findData(current)
-            if index < 0:
-                index = self.combo_piper_voice.findData(
-                    str(self._config.get("piper_voice", "") or "")
-                )
-            self.combo_piper_voice.setCurrentIndex(index if index >= 0 else 0)
+    def _refresh_voices(self, *_args):
+        backend = self._active_backend()
+        if backend == TTS_BACKEND_PIPER:
+            self._voices[TTS_BACKEND_PIPER] = find_piper_voices(
+                self.edit_voices_dir.text().strip()
+            )
         else:
-            self.combo_piper_voice.addItem("No Piper voices found in this folder", "")
-        self.combo_piper_voice.blockSignals(False)
+            self._voices[TTS_BACKEND_SYSTEM] = find_system_voices()
+
+        if backend == TTS_BACKEND_SYSTEM:
+            count = len(self._voices[TTS_BACKEND_SYSTEM])
+            if system_tts_available():
+                self.lbl_system_status.setText(
+                    f"{count} system voice(s) found."
+                    if count else "No system voices found."
+                )
+            else:
+                self.lbl_system_status.setText(
+                    "System TTS is unavailable on this machine. "
+                    "Install espeak-ng or select Piper."
+                )
+
+        self._populate_mapping_voice_combo()
+        self._populate_map_table()
         self._update_voice_info()
 
-    def _current_voice(self) -> str:
-        data = self.combo_piper_voice.currentData()
-        return str(data).strip() if data else ""
+    def _seed_mappings(self, backend: str):
+        suggestions = suggest_locale_mappings(self._voices.get(backend, []))
+        for key, voice in suggestions.items():
+            if key not in self._maps[backend]:
+                self._maps[backend][key] = voice
+                self._suggested[backend].add(key)
 
-    def _voice_model_path(self) -> str:
-        voice = self._current_voice()
-        if not voice:
+    def _autofill_mappings(self):
+        backend = self._active_backend()
+        before = len(self._maps[backend])
+        self._seed_mappings(backend)
+        added = len(self._maps[backend]) - before
+        self._populate_map_table()
+        self.lbl_mapping_status.setText(
+            f"Added {added} suggested mapping(s); review before saving."
+        )
+
+    def _populate_mapping_voice_combo(self):
+        backend = self._active_backend()
+        current = str(self.combo_map_voice.currentData() or "")
+        voices = self._voices.get(backend, [])
+        self.combo_map_voice.blockSignals(True)
+        self.combo_map_voice.clear()
+        for voice in voices:
+            self.combo_map_voice.addItem(voice["label"], voice["name"])
+        index = self.combo_map_voice.findData(current)
+        self.combo_map_voice.setCurrentIndex(index if index >= 0 else 0)
+        self.combo_map_voice.setEnabled(bool(voices))
+        self.combo_map_voice.blockSignals(False)
+
+    def _populate_map_table(self):
+        backend = self._active_backend()
+        mapping = self._maps[backend]
+        names = self._voice_names(backend)
+
+        self.map_table.blockSignals(True)
+        self.map_table.setRowCount(0)
+        self.map_table.setRowCount(len(mapping))
+        for row, key in enumerate(sorted(mapping.keys())):
+            voice = mapping[key]
+            display_key = key.replace("_", "-")
+            if voice not in names:
+                status = "Missing voice"
+            elif key in self._suggested[backend]:
+                status = "Suggested"
+            else:
+                status = "OK"
+            values = [display_key, self._voice_label(backend, voice), status]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, key)
+                self.map_table.setItem(row, col, item)
+        self.map_table.blockSignals(False)
+
+    def _selected_mapping_key(self) -> str:
+        row = self.map_table.currentRow()
+        if row < 0:
             return ""
-        return os.path.join(self.edit_voices_dir.text().strip(), voice + ".onnx")
+        item = self.map_table.item(row, 0)
+        return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+
+    def _on_map_selection(self):
+        key = self._selected_mapping_key()
+        if not key:
+            return
+        backend = self._active_backend()
+        self.combo_map_locale.setEditText(key.replace("_", "-"))
+        voice = self._maps[backend].get(key, "")
+        index = self.combo_map_voice.findData(voice)
+        if index >= 0:
+            self.combo_map_voice.setCurrentIndex(index)
+        self._update_voice_info()
+
+    def _add_mapping(self):
+        backend = self._active_backend()
+        key = self._combo_locale_value(self.combo_map_locale)
+        voice = str(self.combo_map_voice.currentData() or "").strip()
+        if not key:
+            self.lbl_mapping_status.setText("Enter a locale code.")
+            return
+        if not is_proper_locale(key):
+            self.lbl_mapping_status.setText(
+                "Enter a region- or script-specific locale such as de-DE or zh-Hant."
+            )
+            return
+        if not voice:
+            self.lbl_mapping_status.setText("Select a voice.")
+            return
+        if voice not in self._voice_names(backend):
+            self.lbl_mapping_status.setText(
+                "The selected voice is not installed for this backend."
+            )
+            return
+        self._maps[backend][key] = voice
+        self._suggested[backend].discard(key)
+        self._populate_map_table()
+        self.lbl_mapping_status.setText(f"Mapped {key} → {voice}.")
+
+    def _remove_mapping(self):
+        key = self._selected_mapping_key()
+        if not key:
+            self.lbl_mapping_status.setText("Select a mapping to remove.")
+            return
+        backend = self._active_backend()
+        self._maps[backend].pop(key, None)
+        self._suggested[backend].discard(key)
+        self._populate_map_table()
+        self.lbl_mapping_status.setText(f"Removed mapping for {key}.")
 
     def _update_voice_info(self, *_args):
-        voice = self._current_voice()
-        model_path = self._voice_model_path()
-        if not voice or not model_path or not os.path.isfile(model_path):
-            self.lbl_voice_info.setText("No Piper voice selected.")
+        backend = self._active_backend()
+        voice_name = str(self.combo_map_voice.currentData() or "")
+        if backend == TTS_BACKEND_PIPER:
+            if not voice_name:
+                self.spin_speaker.setRange(0, 0)
+                self.spin_speaker.setValue(0)
+                self.spin_speaker.setEnabled(False)
+                return
+            model_path = os.path.join(
+                self.edit_voices_dir.text().strip(), voice_name + ".onnx"
+            )
+            if not os.path.isfile(model_path):
+                self.spin_speaker.setRange(0, 0)
+                self.spin_speaker.setValue(0)
+                self.spin_speaker.setEnabled(False)
+                return
+            info = piper_model_info(model_path)
+            max_speaker = max(0, int(info["num_speakers"]) - 1)
+            self.spin_speaker.setRange(0, max_speaker)
+            self.spin_speaker.setEnabled(max_speaker > 0)
+            if self.spin_speaker.value() > max_speaker:
+                self.spin_speaker.setValue(max_speaker)
+        else:
             self.spin_speaker.setRange(0, 0)
             self.spin_speaker.setValue(0)
             self.spin_speaker.setEnabled(False)
-            return
-
-        info = piper_model_info(model_path)
-        max_speaker = max(0, int(info["num_speakers"]) - 1)
-        self.spin_speaker.setRange(0, max_speaker)
-        self.spin_speaker.setEnabled(max_speaker > 0)
-        if self.spin_speaker.value() > max_speaker:
-            self.spin_speaker.setValue(max_speaker)
-
-        bits: list[str] = []
-        sample_rate = int(info["sample_rate"] or 0)
-        if sample_rate > 0:
-            bits.append(f"{sample_rate:,} Hz")
-        bits.append(f"{info['num_speakers']} speaker(s)")
-
-        speaker_names = info.get("speaker_names") or {}
-        if speaker_names:
-            names = ", ".join(
-                f"{speaker_id}={name}"
-                for speaker_id, name in sorted(speaker_names.items())[:8]
-            )
-            bits.append(f"IDs: {names}")
-        self.lbl_voice_info.setText(" · ".join(bits))
 
     def _current_config(self) -> dict:
         return {
-            "backend": str(self.combo_backend.currentData()),
+            "backend": self._active_backend(),
             "piper_binary": self.edit_piper_binary.text().strip(),
             "piper_voices_dir": self.edit_voices_dir.text().strip(),
-            "piper_voice": self._current_voice(),
             "piper_speed": self.spin_speed.value(),
             "piper_speaker": self.spin_speaker.value(),
             "piper_noise_scale": self.spin_noise_scale.value(),
             "piper_noise_w": self.spin_noise_w.value(),
             "piper_sentence_silence": self.spin_sentence_silence.value(),
+            "system_locale_map": dict(self._maps[TTS_BACKEND_SYSTEM]),
+            "piper_locale_map": dict(self._maps[TTS_BACKEND_PIPER]),
+            "preview_voice": str(self.combo_map_voice.currentData() or ""),
+            "preview_locale": self._combo_locale_value(self.combo_map_locale),
         }
 
     def _play_preview(self):
@@ -2160,29 +2490,45 @@ class TTSSettingsDialog(QDialog):
             self.lbl_test_status.setText("A preview is already being generated.")
             return
 
-        self._preview_player.stop()
-        self._discard_preview_file()
-        self.btn_save_preview.setEnabled(False)
+        backend = self._active_backend()
+        voice = str(self.combo_map_voice.currentData() or "")
+        if not voice:
+            QMessageBox.warning(
+                self, "No Voice Selected", "Select a voice before previewing."
+            )
+            return
 
-        config = self._current_config()
-        if config["backend"] == TTS_BACKEND_PIPER:
+        if backend == TTS_BACKEND_PIPER:
             if not self._resolved_piper_binary():
                 QMessageBox.warning(
                     self, "Piper Binary Missing",
                     "Select a valid piper-tts binary before previewing."
                 )
                 return
-            model_path = self._voice_model_path()
-            if not config["piper_voice"] or not model_path or not os.path.isfile(model_path):
+            model_path = os.path.join(
+                self.edit_voices_dir.text().strip(), voice + ".onnx"
+            )
+            if not os.path.isfile(model_path):
                 QMessageBox.warning(
                     self, "Piper Voice Missing",
                     "Select an installed Piper voice before previewing."
                 )
                 return
+        else:
+            if not system_tts_available():
+                QMessageBox.warning(
+                    self, "System TTS Unavailable",
+                    "No system TTS engine is available. Select Piper or install espeak-ng."
+                )
+                return
 
+        self._preview_player.stop()
+        self._discard_preview_file()
+        self.btn_save_preview.setEnabled(False)
         self.btn_play_preview.setEnabled(False)
         self.lbl_test_status.setText("Synthesizing preview...")
 
+        config = self._current_config()
         worker = TTSPreviewWorker(text, config, parent=self)
         self._preview_worker = worker
         worker.preview_ready.connect(self._on_preview_ready)
@@ -2239,10 +2585,7 @@ class TTSSettingsDialog(QDialog):
             self.lbl_test_status.setText("Generate a preview before saving.")
             return
         target, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save TTS Preview",
-            "tts_preview.wav",
-            "WAV Files (*.wav)"
+            self, "Save TTS Preview", "tts_preview.wav", "WAV Files (*.wav)"
         )
         if not target:
             return
@@ -2254,7 +2597,10 @@ class TTSSettingsDialog(QDialog):
 
     def accept(self):
         config = self._current_config()
-        if config["backend"] == TTS_BACKEND_PIPER:
+        backend = config["backend"]
+        names = self._voice_names(backend)
+
+        if backend == TTS_BACKEND_PIPER:
             if not self._resolved_piper_binary():
                 QMessageBox.warning(
                     self, "Piper Binary Missing",
@@ -2268,19 +2614,26 @@ class TTSSettingsDialog(QDialog):
                     "Select the folder containing your Piper voice models."
                 )
                 return
-            model_path = self._voice_model_path()
-            if not config["piper_voice"] or not model_path or not os.path.isfile(model_path):
-                QMessageBox.warning(
-                    self, "Piper Voice Missing",
-                    "Select an installed Piper voice model."
-                )
-                return
-            if not os.path.isfile(model_path + ".json"):
-                QMessageBox.warning(
-                    self, "Voice Config Missing",
-                    f"Missing voice configuration:\n{model_path}.json"
-                )
-                return
+        elif not system_tts_available():
+            QMessageBox.warning(
+                self, "System TTS Unavailable",
+                "No system TTS engine is available. Select Piper or install espeak-ng."
+            )
+            return
+
+        missing = sorted(
+            key for key, voice in config[f"{backend}_locale_map"].items()
+            if voice not in names
+        )
+        if missing:
+            QMessageBox.warning(
+                self,
+                "Missing Voices",
+                "These mappings reference voices that are not installed:\n"
+                + ", ".join(missing)
+                + "\n\nRemove or update them before saving."
+            )
+            return
 
         save_tts_settings(config)
         super().accept()
@@ -2290,7 +2643,7 @@ class TTSSettingsDialog(QDialog):
         worker = self._preview_worker
         if worker is not None and worker.isRunning():
             worker.cancel()
-            worker.wait(15000)
+            worker.wait(30000)
         self._preview_worker = None
         self._discard_preview_file()
         super().done(result)
@@ -2379,12 +2732,14 @@ def save_translate_settings(config: dict):
     settings.sync()
 
 
-def language_display_name(code: str) -> str:
+def locale_display_name(code: str) -> str:
     normalized = (code or "").strip()
-    for lang_code, label in COMMON_LANGUAGES:
-        if lang_code and lang_code.lower() == normalized.lower():
-            return label.split(" (")[0]
-    return normalized or "the source language"
+    parsed = parse_locale_tag(normalized)
+    if parsed is not None:
+        display = parsed.get_display_name("en")
+        if display:
+            return display
+    return normalized or "the source locale"
 
 
 class TranslationError(Exception):
@@ -2526,8 +2881,8 @@ class OpenAITranslationEngine:
     def translate_batch(
         cls,
         items: list[tuple[int, str]],
-        source_lang: str,
-        target_lang: str,
+        source_locale: str,
+        target_locale: str,
         config: dict
     ) -> dict[int, str]:
         base_url = str(config.get("base_url") or "").strip().rstrip("/")
@@ -2535,18 +2890,30 @@ class OpenAITranslationEngine:
         api_key = str(config.get("api_key") or "").strip()
 
         source_name = (
-            "the source language (auto-detect it)"
-            if not source_lang or source_lang == "auto"
-            else language_display_name(source_lang)
+            "the source locale (auto-detect it)"
+            if not source_locale or source_locale == "auto"
+            else locale_display_name(source_locale)
         )
-        target_name = language_display_name(target_lang)
+        target_code = str(target_locale or "").replace("_", "-")
+        target_name = locale_display_name(target_locale)
+        target_label = (
+            f"{target_name} ({target_code})"
+            if target_code and target_name != target_code
+            else target_code or target_name
+        )
+        target_has_variant = "_" in str(target_locale) or "-" in str(target_locale)
 
         system_prompt = (
             "You are a professional subtitle translator. "
-            f"Translate every input line from {source_name} into {target_name}. "
+            f"Translate every input line from {source_name} into {target_label}. "
             "Keep translations natural, concise, and suitable for subtitles. "
             "Preserve meaning, names, numbers, and punctuation. "
-            "Return exactly one translation for every input id. "
+            + (
+                "Use the spelling, vocabulary, grammar, and punctuation "
+                "appropriate for that specific locale variant. "
+                if target_has_variant else ""
+            )
+            + "Return exactly one translation for every input id. "
             "Do not merge, split, reorder, omit, or add lines. "
             "Do not include explanations or notes. "
             "Return only valid JSON in this exact shape: "
@@ -2762,15 +3129,15 @@ class TranslationWorker(QThread):
     def __init__(
         self,
         items: list[tuple[int, str]],
-        source_lang: str,
-        target_lang: str,
+        source_locale: str,
+        target_locale: str,
         config: dict,
         parent=None
     ):
         super().__init__(parent)
         self.items = items
-        self.source_lang = source_lang
-        self.target_lang = target_lang
+        self.source_locale = source_locale
+        self.target_locale = target_locale
         self.config = dict(config)
         self._cancelled = False
 
@@ -2797,7 +3164,7 @@ class TranslationWorker(QThread):
             try:
                 results.update(
                     OpenAITranslationEngine.translate_batch(
-                        [item], self.source_lang, self.target_lang, self.config
+                        [item], self.source_locale, self.target_locale, self.config
                     )
                 )
                 return
@@ -2820,7 +3187,7 @@ class TranslationWorker(QThread):
             try:
                 results.update(
                     OpenAITranslationEngine.translate_batch(
-                        batch, self.source_lang, self.target_lang, self.config
+                        batch, self.source_locale, self.target_locale, self.config
                     )
                 )
                 return
@@ -2880,8 +3247,8 @@ class TranslateSubtitlesDialog(QDialog):
         self,
         subtitles: list[dict],
         selected_indices: list[int],
-        source_lang: str = "",
-        translation_lang: str = "",
+        source_locale: str = "",
+        translation_locale: str = "",
         parent=None
     ):
         super().__init__(parent)
@@ -2976,17 +3343,17 @@ class TranslateSubtitlesDialog(QDialog):
         engine_layout.addWidget(self.lbl_engine_status)
         layout.addWidget(engine_group)
 
-        language_group = QGroupBox("Languages")
-        language_layout = QVBoxLayout(language_group)
-        language_form = QFormLayout()
-        language_form.setSpacing(8)
+        locale_group = QGroupBox("Locales")
+        locale_layout = QVBoxLayout(locale_group)
+        locale_form = QFormLayout()
+        locale_form.setSpacing(8)
 
-        self.combo_source = self._build_language_combo(include_auto=True, current=source_lang)
-        self.combo_target = self._build_language_combo(
-            include_auto=False, current=translation_lang
+        self.combo_source = self._build_locale_combo(include_auto=True, current=source_locale)
+        self.combo_target = self._build_locale_combo(
+            include_auto=False, current=translation_locale
         )
-        language_form.addRow("Source Language:", self.combo_source)
-        language_form.addRow("Target Language:", self.combo_target)
+        locale_form.addRow("Source Locale:", self.combo_source)
+        locale_form.addRow("Target Locale:", self.combo_target)
 
         self.chk_selected = QCheckBox(
             f"Translate only selected rows ({len(self._selected_indices)})"
@@ -2995,9 +3362,9 @@ class TranslateSubtitlesDialog(QDialog):
         self.chk_selected.setChecked(
             0 < len(self._selected_indices) < len(subtitles)
         )
-        language_form.addRow("", self.chk_selected)
-        language_layout.addLayout(language_form)
-        layout.addWidget(language_group)
+        locale_form.addRow("", self.chk_selected)
+        locale_layout.addLayout(locale_form)
+        layout.addWidget(locale_group)
 
         test_group = QGroupBox("Test")
         test_layout = QVBoxLayout(test_group)
@@ -3050,18 +3417,17 @@ class TranslateSubtitlesDialog(QDialog):
 
         self._update_engine_status()
 
-    def _build_language_combo(self, include_auto: bool, current: str) -> QComboBox:
+    def _build_locale_combo(self, include_auto: bool, current: str) -> QComboBox:
         combo = QComboBox()
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         if combo.lineEdit() is not None:
-            combo.lineEdit().setPlaceholderText("Select a language")
+            combo.lineEdit().setPlaceholderText("Select a locale")
 
         if include_auto:
             combo.addItem("Auto-detect", "auto")
-        for code, label in COMMON_LANGUAGES:
-            if code:
-                combo.addItem(label, code)
+        for code, label in locale_presets():
+            combo.addItem(label, code)
 
         target = (current or "").strip()
         if not target:
@@ -3079,17 +3445,18 @@ class TranslateSubtitlesDialog(QDialog):
         return combo
 
     @staticmethod
-    def _combo_language_code(combo: QComboBox) -> str:
+    def _combo_locale_code(combo: QComboBox) -> str:
         text = combo.currentText().strip()
         if text.lower() in ("auto-detect", "auto"):
             return "auto"
-        data = combo.currentData()
-        if data:
-            return str(data).strip().lower()
-        match = re.search(r"\(([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)\)$", text)
-        if match:
-            return match.group(1).lower()
-        return text.lower()
+        index = combo.currentIndex()
+        raw = text
+        if index >= 0 and text == combo.itemText(index).strip():
+            raw = str(combo.itemData(index) or "").strip()
+        if not raw:
+            return ""
+        normalized = normalize_locale_tag(raw)
+        return normalized or raw.lower().replace("_", "-")
 
     def _current_config(self) -> dict:
         entered_key = self.edit_api_key.text().strip()
@@ -3190,12 +3557,16 @@ class TranslateSubtitlesDialog(QDialog):
         if error:
             return error
 
-        source = self._combo_language_code(self.combo_source)
-        target = self._combo_language_code(self.combo_target)
+        source = self._combo_locale_code(self.combo_source)
+        target = self._combo_locale_code(self.combo_target)
         if not target:
-            return "Choose a target language."
+            return "Choose a target locale."
+        if not is_proper_locale(target):
+            return "Choose a region- or script-specific target locale (for example pt-BR)."
+        if source != "auto" and not is_proper_locale(source):
+            return "Choose a region- or script-specific source locale, or use Auto-detect."
         if source != "auto" and source == target:
-            return "Source and target languages must be different."
+            return "Source and target locales must be different."
         if require_lines and not self._collect_pairs():
             return "There are no non-empty subtitle lines to translate."
         return ""
@@ -3217,8 +3588,8 @@ class TranslateSubtitlesDialog(QDialog):
 
         idx, text = pairs[0]
         config = self._current_config()
-        source = self._combo_language_code(self.combo_source)
-        target = self._combo_language_code(self.combo_target)
+        source = self._combo_locale_code(self.combo_source)
+        target = self._combo_locale_code(self.combo_target)
 
         self.btn_test.setEnabled(False)
         self.lbl_test_status.setText("Testing translation...")
@@ -3299,8 +3670,8 @@ class TranslateSubtitlesDialog(QDialog):
             return
 
         config = self._current_config()
-        source = self._combo_language_code(self.combo_source)
-        target = self._combo_language_code(self.combo_target)
+        source = self._combo_locale_code(self.combo_source)
+        target = self._combo_locale_code(self.combo_target)
         save_translate_settings(config)
 
         self._request_items = pairs
@@ -3332,12 +3703,12 @@ class TranslateSubtitlesDialog(QDialog):
         super().done(result)
 
 
-# --- Language Metadata Dialog ---
+# --- Locale Metadata Dialog ---
 
-class LanguageMetadataDialog(QDialog):
-    def __init__(self, source_lang: str = "", translation_lang: str = "", parent=None):
+class LocaleMetadataDialog(QDialog):
+    def __init__(self, source_locale: str = "", translation_locale: str = "", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Language Metadata")
+        self.setWindowTitle("Locale Metadata")
         self.resize(380, 160)
 
         layout = QVBoxLayout(self)
@@ -3346,13 +3717,16 @@ class LanguageMetadataDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
 
-        self.combo_source = self._build_lang_combo(source_lang)
-        self.combo_translation = self._build_lang_combo(translation_lang)
+        self.combo_source = self._build_locale_combo(source_locale)
+        self.combo_translation = self._build_locale_combo(translation_locale)
 
-        form.addRow("Original Content Language:", self.combo_source)
-        form.addRow("Translation Language:", self.combo_translation)
+        form.addRow("Original Content Locale:", self.combo_source)
+        form.addRow("Translation Locale:", self.combo_translation)
 
-        hint = QLabel("Select a preset or type any ISO / BCP-47 code (e.g., en, tr, pt-BR).")
+        hint = QLabel(
+            "Presets are region- or script-specific. You can type any proper locale "
+            "such as de-DE, pt-BR, or zh-Hant. Language-only tags such as de are not accepted."
+        )
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
 
@@ -3366,19 +3740,20 @@ class LanguageMetadataDialog(QDialog):
         layout.addWidget(hint)
         layout.addWidget(buttons)
 
-    def _build_lang_combo(self, current_code: str) -> QComboBox:
+    def _build_locale_combo(self, current_code: str) -> QComboBox:
         combo = QComboBox()
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
 
-        matched_idx = -1
-        clean_current = current_code.strip()
-        for idx, (code, label) in enumerate(COMMON_LANGUAGES):
-            combo.addItem(label, code)
-            if code and code.lower() == clean_current.lower():
+        combo.addItem("Not set", "")
+        matched_idx = 0
+        clean_current = normalize_locale_tag(current_code) or current_code.strip()
+        for idx, (tag, label) in enumerate(locale_presets(), start=1):
+            combo.addItem(label, tag)
+            if tag.lower() == clean_current.lower():
                 matched_idx = idx
 
-        if matched_idx >= 0:
+        if matched_idx > 0:
             combo.setCurrentIndex(matched_idx)
         elif clean_current:
             combo.setEditText(clean_current)
@@ -3390,19 +3765,38 @@ class LanguageMetadataDialog(QDialog):
     @staticmethod
     def _extract_code(combo: QComboBox) -> str:
         text = combo.currentText().strip()
-        idx = combo.findText(text)
-        if idx >= 0:
-            return str(combo.itemData(idx) or "").strip()
-        match = re.search(r"\(([a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?)\)$", text)
-        if match:
-            return match.group(1)
-        return text
+        index = combo.currentIndex()
+        raw = text
+        if index >= 0 and text == combo.itemText(index).strip():
+            raw = str(combo.itemData(index) or "").strip()
+        if not raw:
+            return ""
+        normalized = normalize_locale_tag(raw)
+        return normalized or raw
 
-    def get_languages(self) -> tuple[str, str]:
+    def get_locales(self) -> tuple[str, str]:
         return (
             self._extract_code(self.combo_source),
             self._extract_code(self.combo_translation),
         )
+
+    def accept(self):
+        source, target = self.get_locales()
+        if source and not is_proper_locale(source):
+            QMessageBox.warning(
+                self, "Invalid Locale",
+                "The original content locale must include a region or script "
+                "(for example de-DE or zh-Hant)."
+            )
+            return
+        if target and not is_proper_locale(target):
+            QMessageBox.warning(
+                self, "Invalid Locale",
+                "The translation locale must include a region or script "
+                "(for example pt-BR or de-AT)."
+            )
+            return
+        super().accept()
 
 
 # --- Merge Short Lines Dialog ---
@@ -4114,7 +4508,7 @@ class WhisperModelDownloadWorker(QThread):
 
 class WhisperWorker(QThread):
     progress = pyqtSignal(int, str)          # percent, stage description
-    finished_ok = pyqtSignal(list, str)      # subtitles, auto-detected language
+    finished_ok = pyqtSignal(list, str)      # subtitles, auto-detected locale
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
 
@@ -4123,7 +4517,7 @@ class WhisperWorker(QThread):
         media_path: str,
         binary: str,
         model: str,
-        language: str = "auto",
+        locale: str = "auto",
         threads: int = 4,
         use_gpu: bool = True,
         translate: bool = False,
@@ -4136,7 +4530,7 @@ class WhisperWorker(QThread):
         self.media_path = media_path
         self.binary = binary
         self.model = model
-        self.language = (language or "auto").strip().lower()
+        self.locale = (locale or "auto").strip().lower()
         self.threads = max(1, int(threads))
         self.use_gpu = use_gpu
         self.translate = translate
@@ -4271,13 +4665,16 @@ class WhisperWorker(QThread):
 
     def _transcribe(self, wav_path: str, out_prefix: str):
         self.progress.emit(5, "Loading Whisper model...")
+        whisper_locale = (self.locale or "auto").strip().lower().replace("_", "-")
+        if whisper_locale != "auto":
+            whisper_locale = whisper_locale.split("-")[0]
         cmd = [
             self.binary,
             "-m", self.model,
             "-f", wav_path,
             "-osrt",
             "-of", out_prefix,
-            "-l", self.language or "auto",
+            "-l", whisper_locale or "auto",
             "-t", str(self.threads),
             "--print-progress",
         ]
@@ -4294,7 +4691,7 @@ class WhisperWorker(QThread):
 
         tail: list[str] = []
         error_lines: list[str] = []
-        detected_lang = ""
+        detected_locale = ""
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             self._proc = proc
@@ -4335,7 +4732,7 @@ class WhisperWorker(QThread):
 
                 match = re.search(r"auto-detected language:\s*([A-Za-z]{2,3})", line)
                 if match:
-                    detected_lang = match.group(1).lower()
+                    detected_locale = match.group(1).lower()
         finally:
             if proc.stderr is not None:
                 try:
@@ -4382,11 +4779,11 @@ class WhisperWorker(QThread):
             return
 
         self.progress.emit(100, "Transcription complete.")
-        self.finished_ok.emit(subtitles, detected_lang)
+        self.finished_ok.emit(subtitles, detected_locale)
 
 
 class WhisperGenerateDialog(QDialog):
-    def __init__(self, source_lang: str = "", parent=None):
+    def __init__(self, source_locale: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("Generate Subtitles with Whisper")
         self.resize(660, 440)
@@ -4440,15 +4837,14 @@ class WhisperGenerateDialog(QDialog):
         form.addRow("Model:", model_row)
         form.addRow("", self.model_status)
 
-        # Language
-        self.lang_combo = QComboBox()
-        self.lang_combo.setEditable(True)
-        self.lang_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.lang_combo.addItem("Auto-detect", "auto")
-        for code, label in COMMON_LANGUAGES:
-            if code:
-                self.lang_combo.addItem(label, code)
-        form.addRow("Spoken Language:", self.lang_combo)
+        # Locale
+        self.locale_combo = QComboBox()
+        self.locale_combo.setEditable(True)
+        self.locale_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.locale_combo.addItem("Auto-detect", "auto")
+        for code, label in locale_presets():
+            self.locale_combo.addItem(label, code)
+        form.addRow("Spoken Locale:", self.locale_combo)
 
         # Threads / GPU
         cpu_count = os.cpu_count() or 4
@@ -4513,7 +4909,7 @@ class WhisperGenerateDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self._load_settings(source_lang)
+        self._load_settings(source_locale)
 
     # --- Settings ---
 
@@ -4531,20 +4927,20 @@ class WhisperGenerateDialog(QDialog):
             return value.strip().lower() in ("1", "true", "yes", "on")
         return bool(value)
 
-    def _load_settings(self, source_lang: str):
+    def _load_settings(self, source_locale: str):
         saved_binary = str(self._settings.value("whisper/binary", "") or "").strip()
         self.binary_edit.setText(saved_binary or find_whisper_binary())
 
         saved_model = str(self._settings.value("whisper/model", "") or "").strip()
         self._refresh_models(saved_model)
 
-        saved_lang = str(self._settings.value("whisper/language", "") or "").strip()
-        target_lang = saved_lang or source_lang.strip() or "auto"
-        idx = self.lang_combo.findData(target_lang)
+        saved_locale = str(self._settings.value("whisper/locale", "") or "").strip()
+        target_locale = saved_locale or source_locale.strip() or "auto"
+        idx = self.locale_combo.findData(target_locale)
         if idx >= 0:
-            self.lang_combo.setCurrentIndex(idx)
+            self.locale_combo.setCurrentIndex(idx)
         else:
-            self.lang_combo.setCurrentText(target_lang)
+            self.locale_combo.setCurrentText(target_locale)
 
         self.threads_spin.setValue(
             self._setting_int("whisper/threads", self.threads_spin.value())
@@ -4568,7 +4964,7 @@ class WhisperGenerateDialog(QDialog):
         settings = self._settings
         settings.setValue("whisper/binary", config["binary"])
         settings.setValue("whisper/model", config["model"])
-        settings.setValue("whisper/language", config["language"])
+        settings.setValue("whisper/locale", config["locale"])
         settings.setValue("whisper/threads", config["threads"])
         settings.setValue("whisper/use_gpu", config["use_gpu"])
         settings.setValue("whisper/translate", config["translate"])
@@ -4667,14 +5063,18 @@ class WhisperGenerateDialog(QDialog):
         data = self.model_combo.currentData()
         return str(data).strip() if data else ""
 
-    def _current_language(self) -> str:
-        text = self.lang_combo.currentText().strip()
-        data = self.lang_combo.currentData()
+    def _current_locale(self) -> str:
+        text = self.locale_combo.currentText().strip()
         if not text or text.lower() in ("auto-detect", "auto"):
             return "auto"
-        if data:
-            return str(data).strip().lower()
-        return text.lower()
+        index = self.locale_combo.currentIndex()
+        raw = text
+        if index >= 0 and text == self.locale_combo.itemText(index).strip():
+            raw = str(self.locale_combo.itemData(index) or "").strip()
+        if not raw:
+            return "auto"
+        normalized = normalize_locale_tag(raw)
+        return normalized or raw.lower().replace("_", "-")
 
     # --- Model downloader ---
 
@@ -4840,6 +5240,16 @@ class WhisperGenerateDialog(QDialog):
                 )
                 return
 
+        locale = self._current_locale()
+        if locale != "auto" and not is_proper_locale(locale):
+            QMessageBox.warning(
+                self,
+                "Invalid Locale",
+                "Choose a region- or script-specific locale (for example en-US or de-DE), "
+                "or use Auto-detect."
+            )
+            return
+
         self._save_settings(self.get_config())
         super().accept()
 
@@ -4848,7 +5258,7 @@ class WhisperGenerateDialog(QDialog):
         return {
             "binary": self.binary_edit.text().strip(),
             "model": self.current_model_path(),
-            "language": self._current_language(),
+            "locale": self._current_locale(),
             "threads": self.threads_spin.value(),
             "use_gpu": self.gpu_check.isChecked(),
             "translate": self.translate_check.isChecked(),
@@ -5578,9 +5988,9 @@ class SubtitleEditor(QMainWindow):
         self._waveform_request_id: int = 0
         self._reset_view_on_waveform: bool = False
 
-        # Project language metadata
-        self.source_lang: str = ""
-        self.translation_lang: str = ""
+        # Project locale metadata
+        self.source_locale: str = ""
+        self.translation_locale: str = ""
 
         # Undo / Redo state
         self._undo_stack: list[list[dict]] = []
@@ -5597,7 +6007,7 @@ class SubtitleEditor(QMainWindow):
         self._init_ui()
         self._apply_theme_styles()
         self._update_undo_redo_actions()
-        self._update_language_menu_label()
+        self._update_locale_menu_label()
 
         app = QApplication.instance()
         app.installEventFilter(self)
@@ -5656,8 +6066,8 @@ class SubtitleEditor(QMainWindow):
         act_open_media.setShortcut(QKeySequence("Ctrl+Shift+O"))
         act_open_media.triggered.connect(self.load_media)
 
-        self.act_set_languages = QAction("Set Languages...", self)
-        self.act_set_languages.triggered.connect(self.configure_languages)
+        self.act_set_locales = QAction("Set Locales...", self)
+        self.act_set_locales.triggered.connect(self.configure_locales)
 
         act_save_srt = QAction("Export SRT...", self)
         act_save_srt.setShortcut(QKeySequence("Ctrl+S"))
@@ -5674,7 +6084,7 @@ class SubtitleEditor(QMainWindow):
         file_menu.addAction(act_open_translation)
         file_menu.addAction(act_open_media)
         file_menu.addSeparator()
-        file_menu.addAction(self.act_set_languages)
+        file_menu.addAction(self.act_set_locales)
         file_menu.addSeparator()
         file_menu.addAction(act_save_srt)
         file_menu.addAction(act_save_json)
@@ -5800,16 +6210,16 @@ class SubtitleEditor(QMainWindow):
         dlg = TTSSettingsDialog(self)
         dlg.exec()
 
-    def _update_language_menu_label(self):
-        src = self.source_lang or "unset"
-        tr = self.translation_lang or "unset"
-        self.act_set_languages.setText(f"Set Languages ({src} → {tr})...")
+    def _update_locale_menu_label(self):
+        src = self.source_locale or "unset"
+        tr = self.translation_locale or "unset"
+        self.act_set_locales.setText(f"Set Locales ({src} → {tr})...")
 
-    def configure_languages(self) -> bool:
-        dlg = LanguageMetadataDialog(self.source_lang, self.translation_lang, self)
+    def configure_locales(self) -> bool:
+        dlg = LocaleMetadataDialog(self.source_locale, self.translation_locale, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.source_lang, self.translation_lang = dlg.get_languages()
-            self._update_language_menu_label()
+            self.source_locale, self.translation_locale = dlg.get_locales()
+            self._update_locale_menu_label()
             return True
         return False
 
@@ -6999,16 +7409,16 @@ class SubtitleEditor(QMainWindow):
 
         if path.lower().endswith(".json"):
             loaded, meta = parse_json_subtitles(raw)
-            self.source_lang = meta.get("source_language", "") or detect_language_from_filename(path)
-            self.translation_lang = meta.get("translation_language", "")
+            self.source_locale = meta.get("source_locale", "") or detect_locale_from_filename(path)
+            self.translation_locale = meta.get("translation_locale", "")
             if any(s.get("translation", "").strip() for s in loaded):
                 self._column_actions[3].setChecked(True)
         else:
             loaded = parse_srt(raw)
-            self.source_lang = detect_language_from_filename(path)
-            self.translation_lang = ""
+            self.source_locale = detect_locale_from_filename(path)
+            self.translation_locale = ""
 
-        self._update_language_menu_label()
+        self._update_locale_menu_label()
         self._push_undo_snapshot()
         self.subtitles = loaded
         self._rebuild_table_and_regions()
@@ -7046,10 +7456,10 @@ class SubtitleEditor(QMainWindow):
             )
             return
 
-        detected_lang = detect_language_from_filename(path)
-        if detected_lang:
-            self.translation_lang = detected_lang
-            self._update_language_menu_label()
+        detected_locale = detect_locale_from_filename(path)
+        if detected_locale:
+            self.translation_locale = detected_locale
+            self._update_locale_menu_label()
 
         self._push_undo_snapshot()
         self._updating_ui = True
@@ -7086,8 +7496,8 @@ class SubtitleEditor(QMainWindow):
         dlg = TranslateSubtitlesDialog(
             self.subtitles,
             selected_rows,
-            self.source_lang or "",
-            self.translation_lang or "",
+            self.source_locale or "",
+            self.translation_locale or "",
             self
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -7162,10 +7572,10 @@ class SubtitleEditor(QMainWindow):
             finally:
                 self._updating_ui = False
 
-            if source and source != "auto" and not self.source_lang:
-                self.source_lang = source
-            self.translation_lang = target
-            self._update_language_menu_label()
+            if source and source != "auto" and not self.source_locale:
+                self.source_locale = source
+            self.translation_locale = target
+            self._update_locale_menu_label()
 
             if not self._column_actions[3].isChecked():
                 self._column_actions[3].setChecked(True)
@@ -7227,7 +7637,7 @@ class SubtitleEditor(QMainWindow):
             )
             return
 
-        dlg = WhisperGenerateDialog(source_lang=self.source_lang or "", parent=self)
+        dlg = WhisperGenerateDialog(source_locale=self.source_locale or "", parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         config = dlg.get_config()
@@ -7244,7 +7654,7 @@ class SubtitleEditor(QMainWindow):
             media_path=media_path,
             binary=config["binary"],
             model=config["model"],
-            language=config["language"],
+            locale=config["locale"],
             threads=config["threads"],
             use_gpu=config["use_gpu"],
             translate=config["translate"],
@@ -7263,9 +7673,9 @@ class SubtitleEditor(QMainWindow):
             progress.setValue(max(0, min(100, percent)))
             progress.setLabelText(stage)
 
-        def on_finished(subtitles: list, detected_lang: str):
+        def on_finished(subtitles: list, detected_locale: str):
             close_progress()
-            self._apply_generated_subtitles(subtitles, config, detected_lang, "Whisper")
+            self._apply_generated_subtitles(subtitles, config, detected_locale, "Whisper")
 
         def on_failed(message: str):
             close_progress()
@@ -7285,7 +7695,7 @@ class SubtitleEditor(QMainWindow):
         self,
         generated: list[dict],
         config: dict,
-        detected_lang: str,
+        detected_locale: str,
         source_label: str = "Transcription"
     ):
         if not generated:
@@ -7327,33 +7737,41 @@ class SubtitleEditor(QMainWindow):
         self._push_undo_snapshot()
         self.subtitles = new_subtitles
         if mode == "replace":
-            self.translation_lang = ""
-        if config.get("translate"):
-            self.source_lang = "en"
-        elif detected_lang:
-            self.source_lang = detected_lang
-        elif config.get("language") and config["language"] != "auto":
-            self.source_lang = config["language"]
+            self.translation_locale = ""
 
-        self._update_language_menu_label()
+        chosen_locale = str(config.get("locale") or "").strip()
+        if chosen_locale != "auto" and is_proper_locale(chosen_locale):
+            self.source_locale = normalize_locale_tag(chosen_locale)
+
+        self._update_locale_menu_label()
         self._rebuild_table_and_regions()
         self._update_find_counter()
 
-        language_note = f" Detected language: {detected_lang}." if detected_lang else ""
+        notes: list[str] = []
+        if detected_locale:
+            notes.append(
+                f"Detected language: {locale_display_name(detected_locale)} "
+                f"({detected_locale})."
+            )
+        if not self.source_locale:
+            notes.append(
+                "Source locale is not set. Choose a region- or script-specific "
+                "locale via File > Set Locales."
+            )
+
         action = "Replaced the subtitles with" if mode == "replace" else "Appended"
-        QMessageBox.information(
-            self,
-            "Transcription Complete",
-            f"{action} {len(generated)} generated line(s).{language_note}"
-        )
+        message = f"{action} {len(generated)} generated line(s)."
+        if notes:
+            message += "\n\n" + "\n".join(notes)
+        QMessageBox.information(self, "Transcription Complete", message)
 
     def save_srt(self):
         has_translation = any(s.get("translation", "").strip() for s in self.subtitles)
         field = "text"
 
         if has_translation or not self.table.isColumnHidden(3):
-            orig_label = f"Original ({self.source_lang})" if self.source_lang else "Original (Subtitle Text)"
-            tr_label = f"Translation ({self.translation_lang})" if self.translation_lang else "Translation"
+            orig_label = f"Original ({self.source_locale})" if self.source_locale else "Original (Subtitle Text)"
+            tr_label = f"Translation ({self.translation_locale})" if self.translation_locale else "Translation"
             choices = [orig_label, tr_label]
             default_idx = 1 if (has_translation and not self.table.isColumnHidden(3)) else 0
             choice, ok = QInputDialog.getItem(
@@ -7368,13 +7786,13 @@ class SubtitleEditor(QMainWindow):
                 return
             field = "translation" if choice == tr_label else "text"
 
-        lang_suffix = (
-            f".{self.translation_lang}" if (field == "translation" and self.translation_lang)
-            else f".{self.source_lang}" if (field == "text" and self.source_lang)
+        locale_suffix = (
+            f".{self.translation_locale}" if (field == "translation" and self.translation_locale)
+            else f".{self.source_locale}" if (field == "text" and self.source_locale)
             else ""
         )
         base_stem = "translation" if field == "translation" else "subtitles"
-        default_name = f"{base_stem}{lang_suffix}.srt"
+        default_name = f"{base_stem}{locale_suffix}.srt"
 
         path, _ = QFileDialog.getSaveFileName(self, "Export SRT", default_name, "SRT Files (*.srt)")
         if not path:
@@ -7386,11 +7804,11 @@ class SubtitleEditor(QMainWindow):
 
     def save_json(self):
         has_translation = any(s.get("translation", "").strip() for s in self.subtitles)
-        needs_source = not self.source_lang.strip()
-        needs_translation = has_translation and not self.translation_lang.strip()
+        needs_source = not self.source_locale.strip()
+        needs_translation = has_translation and not self.translation_locale.strip()
 
         if needs_source or needs_translation:
-            if not self.configure_languages():
+            if not self.configure_locales():
                 return
 
         path, _ = QFileDialog.getSaveFileName(self, "Export JSON", "subtitles.json", "JSON Files (*.json)")
@@ -7402,8 +7820,8 @@ class SubtitleEditor(QMainWindow):
             f.write(
                 dump_json(
                     sorted_subs,
-                    source_language=self.source_lang,
-                    translation_language=self.translation_lang
+                    source_locale=self.source_locale,
+                    translation_locale=self.translation_locale
                 )
             )
 
@@ -7420,7 +7838,7 @@ class SubtitleEditor(QMainWindow):
         dlg = ExportAudioClipsDialog(
             line_count=len(self.subtitles),
             has_translations=has_translations,
-            translation_lang=self.translation_lang,
+            translation_locale=self.translation_locale,
             parent=self
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -7445,6 +7863,61 @@ class SubtitleEditor(QMainWindow):
                 "The selected sequence includes Translation TTS, but all Translation cells are empty."
             )
             return
+
+        if needs_trans:
+            tts_config = options.get("tts_config") or tts_settings_snapshot()
+            backend = tts_config.get("backend", TTS_BACKEND_SYSTEM)
+            if backend == TTS_BACKEND_SYSTEM and not system_tts_available():
+                QMessageBox.warning(
+                    self,
+                    "System TTS Unavailable",
+                    "No system TTS engine is available. Select Piper or install espeak-ng."
+                )
+                return
+
+            voices = OfflineTTSEngine.list_voices(tts_config)
+            voice_names = {voice_id for voice_id, _label in voices}
+            selected_voice = str(options.get("tts_voice") or "")
+            target_locale = str(options.get("tts_locale") or "")
+
+            if selected_voice in ("", "__mapped__"):
+                if not target_locale:
+                    QMessageBox.warning(
+                        self,
+                        "Target Locale Missing",
+                        "Set the translation locale before exporting TTS audio."
+                    )
+                    return
+                if not is_proper_locale(target_locale):
+                    QMessageBox.warning(
+                        self,
+                        "Invalid Target Locale",
+                        "The target locale must include a region or script "
+                        "(for example en-US or tr-TR)."
+                    )
+                    return
+                mapping = tts_config.get(f"{backend}_locale_map", {})
+                resolved = resolve_mapped_voice(
+                    target_locale, mapping, voice_names
+                )
+                if not resolved:
+                    QMessageBox.warning(
+                        self,
+                        "No Voice Mapped",
+                        f"No voice is mapped for locale '{target_locale}'.\n\n"
+                        "Add a mapping in Settings > TTS, or select an explicit voice "
+                        "in the export dialog."
+                    )
+                    return
+                options["tts_voice"] = resolved
+            elif selected_voice not in voice_names:
+                QMessageBox.warning(
+                    self,
+                    "Voice Not Found",
+                    f"The selected voice is not installed: {selected_voice}\n\n"
+                    "Refresh voices in Settings > TTS."
+                )
+                return
 
         ext = options["ext"]
         if options["mode"] == "concat":
