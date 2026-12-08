@@ -1713,22 +1713,78 @@ class MediaExportWorker(QThread):
         return args
 
     @staticmethod
-    def _write_burn_srt(item: dict, duration: float, tmp_dir: str, tag: int) -> str:
+    def _ass_timestamp(seconds: float) -> str:
+        centiseconds = int(round(max(0.0, seconds) * 100))
+        hours, remainder = divmod(centiseconds, 360000)
+        minutes, remainder = divmod(remainder, 6000)
+        whole_seconds, centiseconds = divmod(remainder, 100)
+        return f"{hours}:{minutes:02d}:{whole_seconds:02d}.{centiseconds:02d}"
+
+    @staticmethod
+    def _ass_escape(text: str) -> str:
+        return (
+            str(text)
+            .replace("\\", "\\\\")
+            .replace("{", "\\{")
+            .replace("}", "\\}")
+        )
+
+    def _write_burn_ass(
+        self,
+        item: dict,
+        duration: float,
+        width: int,
+        height: int,
+        tmp_dir: str,
+        tag: int
+    ) -> str:
         original = re.sub(r"\s+", " ", str(item.get("text", ""))).strip()
         translation = re.sub(
             r"\s+", " ", str(item.get("translation", ""))
         ).strip()
-        lines = [line for line in (original, translation) if line]
-        if not lines:
+        if not original and not translation:
             return ""
 
-        path = os.path.join(tmp_dir, f"burn_{tag:05d}.srt")
-        end_time = format_srt_time(max(0.05, duration))
+        font_size = max(18, int(height / 28))
+        translation_size = max(16, int(font_size * 0.88))
+        margin = max(20, int(height * 0.04))
+        original_margin = margin + translation_size + 10 if translation else margin
+
+        path = os.path.join(tmp_dir, f"burn_{tag:05d}.ass")
+        end_time = self._ass_timestamp(max(0.05, duration))
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write("1\n")
-            handle.write(f"00:00:00,000 --> {end_time}\n")
-            handle.write("\n".join(lines))
-            handle.write("\n")
+            handle.write(
+                "[Script Info]\n"
+                "ScriptType: v4.00+\n"
+                f"PlayResX: {width}\n"
+                f"PlayResY: {height}\n"
+                "WrapStyle: 2\n"
+                "ScaledBorderAndShadow: yes\n\n"
+                "[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+                "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                f"Style: Original,DejaVu Sans,{font_size},&H00FFFFFF,&H00FFFFFF,"
+                "&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,24,24,"
+                f"{original_margin},1\n"
+                f"Style: Translation,DejaVu Sans,{translation_size},&H0000FFFF,"
+                "&H0000FFFF,&H00000000,&H64000000,0,-1,0,0,100,100,0,0,1,2,1,2,"
+                f"24,24,{margin},1\n\n"
+                "[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+                "MarginV, Effect, Text\n"
+            )
+            if original:
+                handle.write(
+                    f"Dialogue: 0,0:00:00.00,{end_time},Original,,0,0,0,,"
+                    f"{self._ass_escape(original)}\n"
+                )
+            if translation:
+                handle.write(
+                    f"Dialogue: 0,0:00:00.00,{end_time},Translation,,0,0,0,,"
+                    f"{self._ass_escape(translation)}\n"
+                )
         return path
 
     def _render_video_segment(
@@ -1782,23 +1838,13 @@ class MediaExportWorker(QThread):
                 ]
                 filters = [f"fps={fps:g}", "format=yuv420p"]
 
-            srt_path = ""
+            ass_path = ""
             if burn_subtitles:
-                srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
-            if srt_path:
-                font_size = max(18, int(height / 28))
-                margin = max(20, int(height * 0.04))
-                style = (
-                    "FontName=DejaVu Sans,"
-                    f"FontSize={font_size},"
-                    "PrimaryColour=&H00FFFFFF,"
-                    "OutlineColour=&H00000000,"
-                    "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
-                    f"MarginV={margin}"
+                ass_path = self._write_burn_ass(
+                    item, duration, width, height, tmp_dir, tag
                 )
-                filters.append(
-                    f"subtitles={os.path.basename(srt_path)}:force_style='{style}'"
-                )
+            if ass_path:
+                filters.append(f"ass={os.path.basename(ass_path)}")
 
             return [
                 "ffmpeg", "-y", "-v", "error",
