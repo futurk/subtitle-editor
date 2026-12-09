@@ -150,6 +150,8 @@ def get_theme_colors() -> dict:
             "active_fg": QBrush(QColor("#ffecb3")),
             "merged_bg": QBrush(QColor("#1f3a29")),
             "merged_fg": QBrush(QColor("#c8e6c9")),
+            "warning_bg": QBrush(QColor("#4d2a24")),
+            "warning_fg": QBrush(QColor("#ffb4a2")),
             "muted_text": "#a1a1aa",
         }
     return {
@@ -161,6 +163,8 @@ def get_theme_colors() -> dict:
         "active_fg": QBrush(QColor("#111111")),
         "merged_bg": QBrush(QColor("#e8f5e9")),
         "merged_fg": QBrush(QColor("#111111")),
+        "warning_bg": QBrush(QColor("#ffe3dc")),
+        "warning_fg": QBrush(QColor("#8a2f1a")),
         "muted_text": "#555555",
     }
 
@@ -5085,6 +5089,80 @@ class ExtendSubtitlesDialog(QDialog):
         return result
 
 
+# --- Editor Warning Settings Dialog ---
+
+class EditorWarningsDialog(QDialog):
+    COUNT_MODES = [
+        ("Subtitle", "subtitle"),
+        ("Translation", "translation"),
+        ("Subtitle + Translation", "both"),
+    ]
+
+    def __init__(self, enabled: bool, limit: int, count_mode: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Editor Warnings")
+        self.resize(420, 220)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.chk_enabled = QCheckBox("Highlight subtitles over the character limit")
+        self.chk_enabled.setChecked(enabled)
+
+        self.spin_limit = QSpinBox()
+        self.spin_limit.setRange(1, 500)
+        self.spin_limit.setSuffix(" chars")
+        self.spin_limit.setValue(max(1, min(500, int(limit))))
+
+        self.combo_count = QComboBox()
+        for label, value in self.COUNT_MODES:
+            self.combo_count.addItem(label, value)
+        index = self.combo_count.findData(count_mode)
+        if index >= 0:
+            self.combo_count.setCurrentIndex(index)
+
+        form.addRow("", self.chk_enabled)
+        form.addRow("Character Limit:", self.spin_limit)
+        form.addRow("Count:", self.combo_count)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "Character counts collapse whitespace and count visible Unicode "
+            "characters. Only the relevant subtitle cell is highlighted, and "
+            "warnings are shown before exporting media clips."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.chk_enabled.toggled.connect(self._update_state)
+        self._update_state()
+
+    def _update_state(self, *_args):
+        enabled = self.chk_enabled.isChecked()
+        self.spin_limit.setEnabled(enabled)
+        self.combo_count.setEnabled(enabled)
+
+    def get_settings(self) -> dict:
+        return {
+            "enabled": self.chk_enabled.isChecked(),
+            "limit": self.spin_limit.value(),
+            "count_mode": str(self.combo_count.currentData() or "subtitle"),
+        }
+
+
 # --- Whisper.cpp Workers & Dialog ---
 
 class WhisperModelDownloadWorker(QThread):
@@ -6630,6 +6708,12 @@ class SubtitleEditor(QMainWindow):
         self._last_pos_sec = 0.0
         self._snap_radius_px: float = 10.0
 
+        # Long-line warning state
+        self._long_line_enabled: bool = True
+        self._long_line_limit: int = 42
+        self._long_line_count_mode: str = "subtitle"
+        self._load_long_line_settings()
+
         # Playhead scrubbing & 60 Hz interpolation state
         self._dragging_playhead = False
         self._last_scrub_seek_at = 0.0
@@ -6676,6 +6760,7 @@ class SubtitleEditor(QMainWindow):
     def _apply_theme_styles(self):
         colors = get_theme_colors()
         apply_table_theme(self.table)
+        self._apply_all_length_styles()
         self.time_label.setStyleSheet(
             f"font-family: monospace; font-size: 13px; color: {colors['muted_text']};"
         )
@@ -6864,11 +6949,67 @@ class SubtitleEditor(QMainWindow):
         act_tts_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_tts_settings.triggered.connect(self.open_tts_settings_dialog)
 
+        act_editor_settings = QAction("Editor...", self)
+        act_editor_settings.triggered.connect(self.open_editor_settings_dialog)
+
         settings_menu.addAction(act_tts_settings)
+        settings_menu.addAction(act_editor_settings)
+
+    def _load_long_line_settings(self):
+        settings = _app_settings()
+        value = settings.value("editor/long_line_warning_enabled", True)
+        if isinstance(value, bool):
+            self._long_line_enabled = value
+        else:
+            self._long_line_enabled = str(value).strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+        try:
+            limit = int(settings.value("editor/line_length_limit", 42))
+        except (TypeError, ValueError):
+            limit = 42
+        self._long_line_limit = max(1, min(500, limit))
+        count_mode = str(
+            settings.value("editor/line_length_count_mode", "subtitle") or "subtitle"
+        ).strip().lower()
+        self._long_line_count_mode = (
+            count_mode
+            if count_mode in ("subtitle", "translation", "both")
+            else "subtitle"
+        )
 
     def open_tts_settings_dialog(self):
         dlg = TTSSettingsDialog(self)
         dlg.exec()
+
+    def open_editor_settings_dialog(self):
+        dlg = EditorWarningsDialog(
+            self._long_line_enabled,
+            self._long_line_limit,
+            self._long_line_count_mode,
+            self
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dlg.get_settings()
+        self._long_line_enabled = bool(values["enabled"])
+        self._long_line_limit = max(1, min(500, int(values["limit"])))
+        self._long_line_count_mode = str(values["count_mode"])
+        if self._long_line_count_mode not in ("subtitle", "translation", "both"):
+            self._long_line_count_mode = "subtitle"
+
+        settings = _app_settings()
+        settings.setValue(
+            "editor/long_line_warning_enabled", self._long_line_enabled
+        )
+        settings.setValue("editor/line_length_limit", self._long_line_limit)
+        settings.setValue(
+            "editor/line_length_count_mode", self._long_line_count_mode
+        )
+        settings.remove("editor/line_length_scope")
+        settings.remove("editor/line_length_highlight_target")
+        settings.sync()
+        self._apply_all_length_styles()
 
     def _update_locale_menu_label(self):
         src = self.source_locale or "unset"
@@ -7376,6 +7517,7 @@ class SubtitleEditor(QMainWindow):
             self._push_undo_snapshot(prev_snapshot)
             if self.act_word_wrap.isChecked():
                 self.table.resizeRowsToContents()
+            self._apply_row_length_style(cur_row)
             self._on_position_changed(self.player.position())
 
         self.find_next()
@@ -7409,6 +7551,7 @@ class SubtitleEditor(QMainWindow):
             self._push_undo_snapshot(prev_snapshot)
             if self.act_word_wrap.isChecked():
                 self.table.resizeRowsToContents()
+            self._apply_all_length_styles()
             self._on_position_changed(self.player.position())
         self._update_find_counter()
 
@@ -7960,39 +8103,104 @@ class SubtitleEditor(QMainWindow):
         if abs(new_start - x_min) > min_shift:
             self.plot_widget.setXRange(new_start, new_start + span, padding=0)
 
-    def _highlight_active_row(self, new_row: int):
+    @staticmethod
+    def _visible_character_count(text: str) -> int:
+        return len(re.sub(r"\s+", " ", str(text or "")).strip())
+
+    def _warning_cells(self, sub: dict) -> dict[int, str]:
+        if not self._long_line_enabled:
+            return {}
+        original = self._visible_character_count(sub.get("text", ""))
+        translation = self._visible_character_count(sub.get("translation", ""))
+        limit = self._long_line_limit
+
+        if self._long_line_count_mode == "subtitle":
+            if original > limit:
+                return {
+                    2: f"Subtitle: {original} characters (limit: {limit})"
+                }
+            return {}
+
+        if self._long_line_count_mode == "translation":
+            if translation > limit:
+                return {
+                    3: f"Translation: {translation} characters (limit: {limit})"
+                }
+            return {}
+
+        total = original + translation
+        if total <= limit:
+            return {}
+        tip = f"Subtitle + Translation: {total} characters (limit: {limit})"
+        cells = {2: tip}
+        if translation:
+            cells[3] = tip
+        return cells
+
+    def _apply_row_length_style(self, row: int):
+        if not hasattr(self, "table"):
+            return
+        if row < 0 or row >= self.table.rowCount():
+            return
+        warnings = self._warning_cells(self.subtitles[row])
         colors = get_theme_colors()
+        for col in range(len(self.TABLE_COLUMNS)):
+            item = self.table.item(row, col)
+            if item is None:
+                continue
+            if row == self._active_row:
+                item.setBackground(colors["active_bg"])
+                item.setForeground(colors["active_fg"])
+            elif col in warnings:
+                item.setBackground(colors["warning_bg"])
+                item.setForeground(colors["warning_fg"])
+            else:
+                item.setBackground(DEFAULT_ROW_BG)
+                item.setForeground(DEFAULT_ROW_FG)
+            item.setToolTip(warnings.get(col, ""))
+
+    def _apply_all_length_styles(self):
+        if not hasattr(self, "table"):
+            return
+        for row in range(self.table.rowCount()):
+            self._apply_row_length_style(row)
+
+    def _count_long_lines(self) -> int:
+        return sum(1 for sub in self.subtitles if self._warning_cells(sub))
+
+    def _long_line_count_label(self) -> str:
+        return {
+            "subtitle": "subtitle",
+            "translation": "translation",
+            "both": "subtitle + translation",
+        }.get(self._long_line_count_mode, "subtitle")
+
+    def _highlight_active_row(self, new_row: int):
         self._updating_ui = True
         try:
-            num_cols = len(self.TABLE_COLUMNS)
-            if 0 <= self._active_row < self.table.rowCount():
-                for col in range(num_cols):
-                    item = self.table.item(self._active_row, col)
-                    if item:
-                        item.setBackground(DEFAULT_ROW_BG)
-                        item.setForeground(DEFAULT_ROW_FG)
+            old_row = self._active_row
+            if 0 <= old_row < self.table.rowCount():
+                self._active_row = -1
+                self._apply_row_length_style(old_row)
 
             if 0 <= new_row < self.table.rowCount():
-                for col in range(num_cols):
-                    item = self.table.item(new_row, col)
-                    if item:
-                        item.setBackground(colors["active_bg"])
-                        item.setForeground(colors["active_fg"])
-
+                self._active_row = new_row
+                self._apply_row_length_style(new_row)
                 if (
                     self.chk_auto_scroll.isChecked()
                     and self.table.state() != QAbstractItemView.State.EditingState
                 ):
                     first_visible_col = next(
-                        (c for c in range(num_cols) if not self.table.isColumnHidden(c)),
+                        (c for c in range(len(self.TABLE_COLUMNS))
+                         if not self.table.isColumnHidden(c)),
                         0
                     )
                     self.table.scrollToItem(
                         self.table.item(new_row, first_visible_col),
                         QAbstractItemView.ScrollHint.EnsureVisible
                     )
-
-            self._active_row = new_row
+            else:
+                self._active_row = -1
         finally:
             self._updating_ui = False
 
@@ -8133,6 +8341,7 @@ class SubtitleEditor(QMainWindow):
             self._column_actions[3].setChecked(True)
         elif self.act_word_wrap.isChecked():
             self.table.resizeRowsToContents()
+        self._apply_all_length_styles()
 
         self._update_find_counter()
         self._on_position_changed(self.player.position())
@@ -8231,6 +8440,8 @@ class SubtitleEditor(QMainWindow):
                         item.setText(text)
             finally:
                 self._updating_ui = False
+
+            self._apply_all_length_styles()
 
             if source and source != "auto" and not self.source_locale:
                 self.source_locale = source
@@ -8493,6 +8704,44 @@ class SubtitleEditor(QMainWindow):
                 "Import or create at least one subtitle line before exporting media clips."
             )
             return
+
+        if self._long_line_enabled:
+            flagged = [
+                (idx, sub) for idx, sub in enumerate(self.subtitles)
+                if self._warning_cells(sub)
+            ]
+            if flagged:
+                details = []
+                for idx, sub in flagged[:5]:
+                    original = self._visible_character_count(sub.get("text", ""))
+                    translation = self._visible_character_count(
+                        sub.get("translation", "")
+                    )
+                    details.append(
+                        f"Line {idx + 1}: original {original}, "
+                        f"translation {translation} characters"
+                    )
+                if len(flagged) > 5:
+                    details.append(f"...and {len(flagged) - 5} more.")
+
+                box = QMessageBox(self)
+                box.setWindowTitle("Long Subtitle Lines")
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setText(
+                    f"{len(flagged)} subtitle line(s) exceed the character limit "
+                    f"({self._long_line_limit}, {self._long_line_count_label()})."
+                )
+                box.setInformativeText(
+                    "\n".join(details) + "\n\nExport media anyway?"
+                )
+                export_btn = box.addButton(
+                    "Export Anyway", QMessageBox.ButtonRole.AcceptRole
+                )
+                cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(cancel_btn)
+                box.exec()
+                if box.clickedButton() is not export_btn:
+                    return
 
         has_translations = any(s.get("translation", "").strip() for s in self.subtitles)
         dlg = ExportMediaClipsDialog(
@@ -8806,6 +9055,7 @@ class SubtitleEditor(QMainWindow):
                 self.table.setItem(row, 1, QTableWidgetItem(f"{sub['end']:.2f}"))
                 self.table.setItem(row, 2, QTableWidgetItem(sub["text"]))
                 self.table.setItem(row, 3, QTableWidgetItem(sub.get("translation", "")))
+            self._apply_all_length_styles()
         finally:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -8891,6 +9141,7 @@ class SubtitleEditor(QMainWindow):
                     self._sync_visible_regions()
                 if self.act_word_wrap.isChecked():
                     self.table.resizeRowToContents(row)
+                self._apply_row_length_style(row)
                 self._update_find_counter()
                 self._on_position_changed(self.player.position())
         except ValueError:
