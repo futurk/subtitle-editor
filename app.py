@@ -1341,8 +1341,15 @@ class MediaExportWorker(QThread):
         video_info = None
 
         try:
+            artwork_path = ""
             if is_video:
                 video_info = self._probe_video_info()
+                if video_info and video_info.get("attached_pic"):
+                    artwork_path = self._extract_cover_art(
+                        tmp_dir, int(video_info.get("stream_index") or 0)
+                    )
+                    if not artwork_path:
+                        video_info = None
 
             source_audio_path = ""
             if needs_orig:
@@ -1461,7 +1468,7 @@ class MediaExportWorker(QThread):
                         )
                         self._render_video_segment(
                             item, audio_path, out_file, ext,
-                            video_info, burn_subtitles,
+                            video_info, artwork_path, burn_subtitles,
                             use_ass_styling, tmp_dir, idx
                         )
                     else:
@@ -1490,7 +1497,7 @@ class MediaExportWorker(QThread):
                         )
                         self._render_black_video(
                             lead_path, leading_silence_sec,
-                            video_info, ext, tmp_dir
+                            video_info, ext, tmp_dir, artwork_path
                         )
                         segments.append(lead_path)
 
@@ -1530,7 +1537,7 @@ class MediaExportWorker(QThread):
                         )
                         self._render_video_segment(
                             item, audio_path, segment_path, ext,
-                            video_info, burn_subtitles,
+                            video_info, artwork_path, burn_subtitles,
                             use_ass_styling, tmp_dir, row_idx
                         )
                         segments.append(segment_path)
@@ -1541,7 +1548,7 @@ class MediaExportWorker(QThread):
                             )
                             self._render_black_video(
                                 pause_path, line_pause_sec,
-                                video_info, ext, tmp_dir
+                                video_info, ext, tmp_dir, artwork_path
                             )
                             segments.append(pause_path)
 
@@ -1640,8 +1647,10 @@ class MediaExportWorker(QThread):
             return None
         cmd = [
             "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,avg_frame_rate",
+            "-select_streams", "v",
+            "-show_entries",
+            "stream=index,width,height,avg_frame_rate:"
+            "stream_disposition=attached_pic",
             "-of", "json",
             self.media_path,
         ]
@@ -1656,29 +1665,77 @@ class MediaExportWorker(QThread):
         streams = data.get("streams") if isinstance(data, dict) else None
         if not streams:
             return None
-        stream = streams[0]
-        try:
-            width = int(stream.get("width") or 0)
-            height = int(stream.get("height") or 0)
-        except (TypeError, ValueError):
-            return None
-        if width <= 0 or height <= 0:
-            return None
 
-        width -= width % 2
-        height -= height % 2
-        fps = DEFAULT_VIDEO_FPS
-        rate = str(stream.get("avg_frame_rate") or "")
-        if "/" in rate:
+        artwork = None
+        for stream in streams:
             try:
-                numerator, denominator = rate.split("/", 1)
-                if int(denominator) > 0:
-                    candidate = int(numerator) / int(denominator)
-                    if 1.0 <= candidate <= 120.0:
-                        fps = candidate
-            except (TypeError, ValueError, ZeroDivisionError):
-                pass
-        return {"width": width, "height": height, "fps": fps}
+                width = int(stream.get("width") or 0)
+                height = int(stream.get("height") or 0)
+            except (TypeError, ValueError):
+                continue
+            if width <= 0 or height <= 0:
+                continue
+            width -= width % 2
+            height -= height % 2
+
+            disposition = stream.get("disposition") or {}
+            attached = bool(disposition.get("attached_pic"))
+            if attached:
+                if artwork is None:
+                    artwork = {
+                        "attached_pic": True,
+                        "stream_index": int(stream.get("index") or 0),
+                        "width": width,
+                        "height": height,
+                    }
+                continue
+
+            fps = 0.0
+            rate = str(stream.get("avg_frame_rate") or "")
+            if "/" in rate:
+                try:
+                    numerator, denominator = rate.split("/", 1)
+                    if int(denominator) > 0:
+                        candidate = int(numerator) / int(denominator)
+                        if 1.0 <= candidate <= 120.0:
+                            fps = candidate
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+            if fps > 0.0:
+                return {
+                    "attached_pic": False,
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                }
+
+        return artwork
+
+    def _extract_cover_art(self, tmp_dir: str, stream_index: int = 0) -> str:
+        if not self.media_path or not os.path.isfile(self.media_path):
+            return ""
+        path = os.path.join(tmp_dir, "cover_art.png")
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", os.path.abspath(self.media_path),
+            "-map", f"0:{max(0, int(stream_index))}",
+            "-frames:v", "1",
+            "-c:v", "png",
+            path,
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return ""
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+        return ""
 
     @staticmethod
     def _wav_duration(path: str) -> float:
@@ -1824,6 +1881,7 @@ class MediaExportWorker(QThread):
         out_file: str,
         ext: str,
         video_info: dict | None,
+        artwork_path: str,
         burn_subtitles: bool,
         use_ass_styling: bool,
         tmp_dir: str,
@@ -1833,9 +1891,15 @@ class MediaExportWorker(QThread):
         if duration <= 0.01:
             raise RuntimeError("The generated audio segment is empty.")
 
-        width = int((video_info or {}).get("width") or DEFAULT_VIDEO_WIDTH)
-        height = int((video_info or {}).get("height") or DEFAULT_VIDEO_HEIGHT)
-        fps = float((video_info or {}).get("fps") or DEFAULT_VIDEO_FPS)
+        real_video = bool(video_info and not video_info.get("attached_pic"))
+        if real_video:
+            width = int(video_info.get("width") or DEFAULT_VIDEO_WIDTH)
+            height = int(video_info.get("height") or DEFAULT_VIDEO_HEIGHT)
+            fps = float(video_info.get("fps") or DEFAULT_VIDEO_FPS)
+        else:
+            width = DEFAULT_VIDEO_WIDTH
+            height = DEFAULT_VIDEO_HEIGHT
+            fps = DEFAULT_VIDEO_FPS
         width = max(2, width - (width % 2))
         height = max(2, height - (height % 2))
 
@@ -1862,12 +1926,27 @@ class MediaExportWorker(QThread):
                     "-i", os.path.abspath(self.media_path),
                 ]
             else:
-                inputs = [
-                    "-f", "lavfi",
-                    "-i",
-                    f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
-                ]
-                filters = [f"fps={fps:g}", "format=yuv420p"]
+                if artwork_path and os.path.isfile(artwork_path):
+                    inputs = [
+                        "-loop", "1",
+                        "-i", os.path.abspath(artwork_path),
+                    ]
+                    filters = [
+                        f"scale={width}:{height}:"
+                        "force_original_aspect_ratio=decrease",
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black",
+                        "setsar=1",
+                        f"fps={fps:g}",
+                        "format=yuv420p",
+                        f"trim=duration={duration:.3f}",
+                    ]
+                else:
+                    inputs = [
+                        "-f", "lavfi",
+                        "-i",
+                        f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
+                    ]
+                    filters = [f"fps={fps:g}", "format=yuv420p"]
 
             if burn_subtitles:
                 if use_ass_styling:
@@ -1906,7 +1985,9 @@ class MediaExportWorker(QThread):
                 out_file,
             ]
 
-        use_source = bool(video_info and self.media_path and os.path.isfile(self.media_path))
+        use_source = bool(
+            real_video and self.media_path and os.path.isfile(self.media_path)
+        )
         try:
             subprocess.run(
                 build_command(use_source),
@@ -1932,25 +2013,53 @@ class MediaExportWorker(QThread):
         duration: float,
         video_info: dict | None,
         ext: str,
-        tmp_dir: str
+        tmp_dir: str,
+        artwork_path: str = ""
     ):
-        width = int((video_info or {}).get("width") or DEFAULT_VIDEO_WIDTH)
-        height = int((video_info or {}).get("height") or DEFAULT_VIDEO_HEIGHT)
-        fps = float((video_info or {}).get("fps") or DEFAULT_VIDEO_FPS)
+        real_video = bool(video_info and not video_info.get("attached_pic"))
+        if real_video:
+            width = int(video_info.get("width") or DEFAULT_VIDEO_WIDTH)
+            height = int(video_info.get("height") or DEFAULT_VIDEO_HEIGHT)
+            fps = float(video_info.get("fps") or DEFAULT_VIDEO_FPS)
+        else:
+            width = DEFAULT_VIDEO_WIDTH
+            height = DEFAULT_VIDEO_HEIGHT
+            fps = DEFAULT_VIDEO_FPS
         width = max(2, width - (width % 2))
         height = max(2, height - (height % 2))
 
-        cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "lavfi",
-            "-i", f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
+        audio_args = [
             "-f", "lavfi",
             "-i", "anullsrc=r=44100:cl=stereo",
-            "-t", f"{duration:.3f}",
-            "-vf", f"fps={fps:g},format=yuv420p",
-            *self._video_codec_args(ext),
-            out_file,
         ]
+
+        if artwork_path and os.path.isfile(artwork_path):
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-loop", "1",
+                "-i", os.path.abspath(artwork_path),
+                *audio_args,
+                "-t", f"{duration:.3f}",
+                "-vf",
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                f"setsar=1,fps={fps:g},format=yuv420p",
+                *self._video_codec_args(ext),
+                out_file,
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi",
+                "-i",
+                f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
+                *audio_args,
+                "-t", f"{duration:.3f}",
+                "-vf", f"fps={fps:g},format=yuv420p",
+                *self._video_codec_args(ext),
+                out_file,
+            ]
+
         subprocess.run(
             cmd,
             check=True,
