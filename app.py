@@ -1822,10 +1822,21 @@ class MediaExportWorker(QThread):
         if not original and not translation:
             return ""
 
+        # libass uses a 288-unit vertical script space by default. The SRT
+        # force_style path inherits that space, so using the video height here
+        # made ASS text render much smaller at the same FontSize. Keep the same
+        # 288-unit space and derive PlayResX from the frame aspect ratio so ASS
+        # and SRT subtitle sizes and margins match visually.
+        play_res_y = 288
+        play_res_x = max(1, int(round(width * play_res_y / height)))
+        # Font sizes and vertical margin are expressed in that 288-unit space
+        # and therefore scale to pixels with the video height.
         font_size = max(18, int(height / 28))
         translation_size = max(16, int(font_size * 0.88))
         margin = max(20, int(height * 0.04))
-        side_margin = max(24, int(width * 0.06))
+        # Side margins also use script units; keep them proportional to the
+        # aspect-corrected script width rather than raw output pixels.
+        side_margin = max(10, int(play_res_x * 0.06))
 
         path = os.path.join(tmp_dir, f"burn_{tag:05d}.ass")
         end_time = self._ass_timestamp(max(0.05, duration))
@@ -1833,8 +1844,8 @@ class MediaExportWorker(QThread):
             handle.write(
                 "[Script Info]\n"
                 "ScriptType: v4.00+\n"
-                f"PlayResX: {width}\n"
-                f"PlayResY: {height}\n"
+                f"PlayResX: {play_res_x}\n"
+                f"PlayResY: {play_res_y}\n"
                 "WrapStyle: 0\n"
                 "ScaledBorderAndShadow: yes\n\n"
                 "[V4+ Styles]\n"
