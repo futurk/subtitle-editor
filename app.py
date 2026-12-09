@@ -1748,7 +1748,7 @@ class MediaExportWorker(QThread):
         font_size = max(18, int(height / 28))
         translation_size = max(16, int(font_size * 0.88))
         margin = max(20, int(height * 0.04))
-        original_margin = margin + translation_size + 10 if translation else margin
+        side_margin = max(24, int(width * 0.06))
 
         path = os.path.join(tmp_dir, f"burn_{tag:05d}.ass")
         end_time = self._ass_timestamp(max(0.05, duration))
@@ -1758,7 +1758,7 @@ class MediaExportWorker(QThread):
                 "ScriptType: v4.00+\n"
                 f"PlayResX: {width}\n"
                 f"PlayResY: {height}\n"
-                "WrapStyle: 2\n"
+                "WrapStyle: 0\n"
                 "ScaledBorderAndShadow: yes\n\n"
                 "[V4+ Styles]\n"
                 "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
@@ -1766,21 +1766,31 @@ class MediaExportWorker(QThread):
                 "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
                 "Alignment, MarginL, MarginR, MarginV, Encoding\n"
                 f"Style: Original,DejaVu Sans,{font_size},&H00FFFFFF,&H00FFFFFF,"
-                "&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,24,24,"
-                f"{original_margin},1\n"
+                "&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,"
+                f"{side_margin},{side_margin},{margin},1\n"
                 f"Style: Translation,DejaVu Sans,{translation_size},&H0000FFFF,"
                 "&H0000FFFF,&H00000000,&H64000000,0,-1,0,0,100,100,0,0,1,2,1,2,"
-                f"24,24,{margin},1\n\n"
+                f"{side_margin},{side_margin},{margin},1\n\n"
                 "[Events]\n"
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
                 "MarginV, Effect, Text\n"
             )
-            if original:
+            if original and translation:
+                text = (
+                    f"{self._ass_escape(original)}\\N"
+                    "{\\rTranslation}"
+                    f"{self._ass_escape(translation)}"
+                )
+                handle.write(
+                    f"Dialogue: 0,0:00:00.00,{end_time},Original,,0,0,0,,"
+                    f"{text}\n"
+                )
+            elif original:
                 handle.write(
                     f"Dialogue: 0,0:00:00.00,{end_time},Original,,0,0,0,,"
                     f"{self._ass_escape(original)}\n"
                 )
-            if translation:
+            elif translation:
                 handle.write(
                     f"Dialogue: 0,0:00:00.00,{end_time},Translation,,0,0,0,,"
                     f"{self._ass_escape(translation)}\n"
