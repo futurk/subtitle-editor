@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-from PyQt6.QtGui import QAction, QKeySequence, QColor, QBrush, QOpenGLContext
+from PyQt6.QtGui import QAction, QKeySequence, QColor, QBrush, QPalette, QOpenGLContext
 from PyQt6.QtCore import (
     Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, QSettings, pyqtSignal
 )
@@ -928,6 +928,221 @@ APP_SETTINGS_APP = "SubtitleEditor"
 
 def _app_settings() -> QSettings:
     return QSettings(APP_SETTINGS_ORG, APP_SETTINGS_APP)
+
+
+# --- Appearance / System Theme ---
+
+APPEARANCE_AUTO = "auto"
+APPEARANCE_DARK = "dark"
+APPEARANCE_LIGHT = "light"
+_AUTO_DARK_CACHE: bool | None = None
+
+
+def load_appearance_preference() -> str:
+    try:
+        value = str(_app_settings().value("appearance/theme", APPEARANCE_AUTO) or "")
+    except Exception:
+        value = APPEARANCE_AUTO
+    value = value.strip().lower()
+    return value if value in (APPEARANCE_AUTO, APPEARANCE_DARK, APPEARANCE_LIGHT) else APPEARANCE_AUTO
+
+
+def save_appearance_preference(preference: str):
+    preference = preference.strip().lower()
+    if preference not in (APPEARANCE_AUTO, APPEARANCE_DARK, APPEARANCE_LIGHT):
+        preference = APPEARANCE_AUTO
+    settings = _app_settings()
+    settings.setValue("appearance/theme", preference)
+    settings.sync()
+
+
+def clear_auto_theme_cache():
+    global _AUTO_DARK_CACHE
+    _AUTO_DARK_CACHE = None
+
+
+def _gnome_family_desktop() -> bool:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    return any(
+        name in desktop
+        for name in ("gnome", "unity", "cinnamon", "mate", "budgie", "pantheon")
+    )
+
+
+def _desktop_prefers_dark() -> bool:
+    global _AUTO_DARK_CACHE
+    if _AUTO_DARK_CACHE is not None:
+        return _AUTO_DARK_CACHE
+
+    dark = False
+
+    gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
+    if "dark" in gtk_theme:
+        dark = True
+
+    if not dark and _gnome_family_desktop():
+        try:
+            result = subprocess.run(
+                [
+                    "gsettings", "get",
+                    "org.gnome.desktop.interface", "color-scheme",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            value = (result.stdout or "").strip().lower()
+            if "prefer-dark" in value or value.endswith("dark'"):
+                dark = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        if not dark:
+            try:
+                result = subprocess.run(
+                    [
+                        "gsettings", "get",
+                        "org.gnome.desktop.interface", "gtk-theme",
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if "dark" in (result.stdout or "").lower():
+                    dark = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    _AUTO_DARK_CACHE = dark
+    return dark
+
+
+def detect_system_dark(app: QApplication) -> bool:
+    scheme = app.styleHints().colorScheme()
+    if scheme == Qt.ColorScheme.Dark:
+        return True
+    # Do not stop on Light: Qt may not be reading the desktop theme.
+    if _desktop_prefers_dark():
+        return True
+    return False
+
+
+def _build_dark_palette() -> QPalette:
+    palette = QPalette()
+    colors = {
+        QPalette.ColorRole.Window: "#2b2b2b",
+        QPalette.ColorRole.WindowText: "#e4e4e7",
+        QPalette.ColorRole.Base: "#1e1e1e",
+        QPalette.ColorRole.AlternateBase: "#252525",
+        QPalette.ColorRole.ToolTipBase: "#2b2b30",
+        QPalette.ColorRole.ToolTipText: "#e4e4e7",
+        QPalette.ColorRole.Text: "#e4e4e7",
+        QPalette.ColorRole.Button: "#353535",
+        QPalette.ColorRole.ButtonText: "#e4e4e7",
+        QPalette.ColorRole.BrightText: "#ff6b6b",
+        QPalette.ColorRole.Highlight: "#4a90d9",
+        QPalette.ColorRole.HighlightedText: "#ffffff",
+        QPalette.ColorRole.Link: "#64b5f6",
+        QPalette.ColorRole.LinkVisited: "#ba68c8",
+        QPalette.ColorRole.PlaceholderText: "#a1a1aa",
+        QPalette.ColorRole.Light: "#4a4a4a",
+        QPalette.ColorRole.Midlight: "#404040",
+        QPalette.ColorRole.Dark: "#1b1b1b",
+        QPalette.ColorRole.Mid: "#2f2f2f",
+        QPalette.ColorRole.Shadow: "#121212",
+    }
+    for role, color in colors.items():
+        palette.setColor(role, QColor(color))
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+    ):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#7a7a7a"))
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.Highlight,
+        QColor("#3a3a3a"),
+    )
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.HighlightedText,
+        QColor("#8a8a8a"),
+    )
+    return palette
+
+
+def _build_light_palette() -> QPalette:
+    palette = QPalette()
+    colors = {
+        QPalette.ColorRole.Window: "#faf9f8",
+        QPalette.ColorRole.WindowText: "#111111",
+        QPalette.ColorRole.Base: "#ffffff",
+        QPalette.ColorRole.AlternateBase: "#f4f4f5",
+        QPalette.ColorRole.ToolTipBase: "#ffffdc",
+        QPalette.ColorRole.ToolTipText: "#111111",
+        QPalette.ColorRole.Text: "#111111",
+        QPalette.ColorRole.Button: "#f0f0f0",
+        QPalette.ColorRole.ButtonText: "#111111",
+        QPalette.ColorRole.BrightText: "#cc0000",
+        QPalette.ColorRole.Highlight: "#0078d4",
+        QPalette.ColorRole.HighlightedText: "#ffffff",
+        QPalette.ColorRole.Link: "#0066cc",
+        QPalette.ColorRole.LinkVisited: "#7b1fa2",
+        QPalette.ColorRole.PlaceholderText: "#777777",
+        QPalette.ColorRole.Light: "#ffffff",
+        QPalette.ColorRole.Midlight: "#e8e8e8",
+        QPalette.ColorRole.Dark: "#c0c0c0",
+        QPalette.ColorRole.Mid: "#b0b0b0",
+        QPalette.ColorRole.Shadow: "#808080",
+    }
+    for role, color in colors.items():
+        palette.setColor(role, QColor(color))
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+    ):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#a0a0a0"))
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.Highlight,
+        QColor("#d0d0d0"),
+    )
+    palette.setColor(
+        QPalette.ColorGroup.Disabled,
+        QPalette.ColorRole.HighlightedText,
+        QColor("#808080"),
+    )
+    return palette
+
+
+def apply_appearance(
+    app: QApplication,
+    preference: str | None = None,
+    refresh_detection: bool = False
+) -> bool:
+    """Applies the effective appearance palette. Returns True when dark."""
+    if preference is None:
+        preference = load_appearance_preference()
+    if refresh_detection:
+        clear_auto_theme_cache()
+
+    if preference == APPEARANCE_DARK:
+        effective_dark = True
+    elif preference == APPEARANCE_LIGHT:
+        effective_dark = False
+    else:
+        effective_dark = detect_system_dark(app)
+
+    current_dark = app.palette().window().color().lightness() < 128
+    if effective_dark and not current_dark:
+        app.setPalette(_build_dark_palette())
+    elif not effective_dark and current_dark:
+        app.setPalette(_build_light_palette())
+    return effective_dark
 
 
 def _whisper_models_dir() -> str:
@@ -5163,6 +5378,56 @@ class EditorWarningsDialog(QDialog):
         }
 
 
+# --- Appearance Settings Dialog ---
+
+class AppearanceDialog(QDialog):
+    OPTIONS = [
+        ("Auto (system)", APPEARANCE_AUTO),
+        ("Dark", APPEARANCE_DARK),
+        ("Light", APPEARANCE_LIGHT),
+    ]
+
+    def __init__(self, preference: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Appearance")
+        self.resize(380, 170)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.combo_theme = QComboBox()
+        for label, value in self.OPTIONS:
+            self.combo_theme.addItem(label, value)
+        index = self.combo_theme.findData(preference)
+        if index >= 0:
+            self.combo_theme.setCurrentIndex(index)
+        form.addRow("Theme:", self.combo_theme)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "Auto follows Qt's color scheme and, on GNOME-family desktops, the "
+            "system color-scheme setting. Dark/Light override the palette "
+            "immediately."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_preference(self) -> str:
+        return str(self.combo_theme.currentData() or APPEARANCE_AUTO)
+
+
 # --- Whisper.cpp Workers & Dialog ---
 
 class WhisperModelDownloadWorker(QThread):
@@ -6756,6 +7021,17 @@ class SubtitleEditor(QMainWindow):
         app = QApplication.instance()
         app.installEventFilter(self)
         app.paletteChanged.connect(self._apply_theme_styles)
+        if hasattr(app.styleHints(), "colorSchemeChanged"):
+            app.styleHints().colorSchemeChanged.connect(
+                self._on_system_color_scheme_changed
+            )
+
+    def _on_system_color_scheme_changed(self, *_args):
+        if load_appearance_preference() != APPEARANCE_AUTO:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            apply_appearance(app, APPEARANCE_AUTO, refresh_detection=True)
 
     def _apply_theme_styles(self):
         colors = get_theme_colors()
@@ -6949,10 +7225,14 @@ class SubtitleEditor(QMainWindow):
         act_tts_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_tts_settings.triggered.connect(self.open_tts_settings_dialog)
 
+        act_appearance = QAction("Appearance...", self)
+        act_appearance.triggered.connect(self.open_appearance_dialog)
+
         act_editor_settings = QAction("Editor...", self)
         act_editor_settings.triggered.connect(self.open_editor_settings_dialog)
 
         settings_menu.addAction(act_tts_settings)
+        settings_menu.addAction(act_appearance)
         settings_menu.addAction(act_editor_settings)
 
     def _load_long_line_settings(self):
@@ -6981,6 +7261,17 @@ class SubtitleEditor(QMainWindow):
     def open_tts_settings_dialog(self):
         dlg = TTSSettingsDialog(self)
         dlg.exec()
+
+    def open_appearance_dialog(self):
+        dlg = AppearanceDialog(load_appearance_preference(), self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        preference = dlg.get_preference()
+        save_appearance_preference(preference)
+        clear_auto_theme_cache()
+        app = QApplication.instance()
+        if app is not None:
+            apply_appearance(app, preference, refresh_detection=True)
 
     def open_editor_settings_dialog(self):
         dlg = EditorWarningsDialog(
@@ -9162,6 +9453,9 @@ if __name__ == "__main__":
         locale.setlocale(locale.LC_NUMERIC, "C")
     except Exception:
         pass
+    apply_appearance(
+        app, load_appearance_preference(), refresh_detection=True
+    )
     window = SubtitleEditor()
     window.show()
     sys.exit(app.exec())
