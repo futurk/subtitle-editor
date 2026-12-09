@@ -1286,6 +1286,7 @@ class MediaExportWorker(QThread):
         tts_voice = self.options["tts_voice"]
         tts_config = self.options.get("tts_config") or tts_settings_snapshot()
         burn_subtitles = bool(self.options.get("burn_subtitles", True))
+        use_ass_styling = bool(self.options.get("use_ass_styling", True))
 
         needs_orig = "orig" in sequence
         needs_trans = "trans" in sequence
@@ -1461,7 +1462,7 @@ class MediaExportWorker(QThread):
                         self._render_video_segment(
                             item, audio_path, out_file, ext,
                             video_info, burn_subtitles,
-                            tmp_dir, idx
+                            use_ass_styling, tmp_dir, idx
                         )
                     else:
                         step += 1
@@ -1530,7 +1531,7 @@ class MediaExportWorker(QThread):
                         self._render_video_segment(
                             item, audio_path, segment_path, ext,
                             video_info, burn_subtitles,
-                            tmp_dir, row_idx
+                            use_ass_styling, tmp_dir, row_idx
                         )
                         segments.append(segment_path)
 
@@ -1729,6 +1730,25 @@ class MediaExportWorker(QThread):
             .replace("}", "\\}")
         )
 
+    @staticmethod
+    def _write_burn_srt(item: dict, duration: float, tmp_dir: str, tag: int) -> str:
+        original = re.sub(r"\s+", " ", str(item.get("text", ""))).strip()
+        translation = re.sub(
+            r"\s+", " ", str(item.get("translation", ""))
+        ).strip()
+        lines = [line for line in (original, translation) if line]
+        if not lines:
+            return ""
+
+        path = os.path.join(tmp_dir, f"burn_{tag:05d}.srt")
+        end_time = format_srt_time(max(0.05, duration))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("1\n")
+            handle.write(f"00:00:00,000 --> {end_time}\n")
+            handle.write("\n".join(lines))
+            handle.write("\n")
+        return path
+
     def _write_burn_ass(
         self,
         item: dict,
@@ -1805,6 +1825,7 @@ class MediaExportWorker(QThread):
         ext: str,
         video_info: dict | None,
         burn_subtitles: bool,
+        use_ass_styling: bool,
         tmp_dir: str,
         tag: int
     ):
@@ -1848,13 +1869,30 @@ class MediaExportWorker(QThread):
                 ]
                 filters = [f"fps={fps:g}", "format=yuv420p"]
 
-            ass_path = ""
             if burn_subtitles:
-                ass_path = self._write_burn_ass(
-                    item, duration, width, height, tmp_dir, tag
-                )
-            if ass_path:
-                filters.append(f"ass={os.path.basename(ass_path)}")
+                if use_ass_styling:
+                    ass_path = self._write_burn_ass(
+                        item, duration, width, height, tmp_dir, tag
+                    )
+                    if ass_path:
+                        filters.append(f"ass={os.path.basename(ass_path)}")
+                else:
+                    srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
+                    if srt_path:
+                        font_size = max(18, int(height / 28))
+                        margin = max(20, int(height * 0.04))
+                        style = (
+                            "FontName=DejaVu Sans,"
+                            f"FontSize={font_size},"
+                            "PrimaryColour=&H00FFFFFF,"
+                            "OutlineColour=&H00000000,"
+                            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
+                            f"MarginV={margin}"
+                        )
+                        filters.append(
+                            f"subtitles={os.path.basename(srt_path)}:"
+                            f"force_style='{style}'"
+                        )
 
             return [
                 "ffmpeg", "-y", "-v", "error",
@@ -2223,6 +2261,13 @@ class ExportMediaClipsDialog(QDialog):
             "Burn original and translated subtitles into video exports."
         )
 
+        self.chk_use_ass = QCheckBox("Use ASS for custom styling")
+        self.chk_use_ass.setChecked(True)
+        self.chk_use_ass.setToolTip(
+            "Use distinct ASS styling for original and translated text. "
+            "When disabled, use the previous uniform SRT styling."
+        )
+
         voice_row = QWidget()
         voice_layout = QHBoxLayout(voice_row)
         voice_layout.setContentsMargins(0, 0, 0, 0)
@@ -2240,6 +2285,7 @@ class ExportMediaClipsDialog(QDialog):
         form.addRow("Media Format:", self.combo_format)
         form.addRow("Original Trim Padding:", self.spin_padding)
         form.addRow("", self.chk_burn_subtitles)
+        form.addRow("", self.chk_use_ass)
 
         self.info_label = QLabel("")
         self.info_label.setWordWrap(True)
@@ -2267,6 +2313,7 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_format.currentIndexChanged.connect(self._update_state)
         self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
         self.chk_burn_subtitles.toggled.connect(self._update_state)
+        self.chk_use_ass.toggled.connect(self._update_state)
         self.spin_leading_silence.valueChanged.connect(self._update_state)
         self.spin_seg_pause.valueChanged.connect(self._update_state)
         self.spin_line_pause.valueChanged.connect(self._update_state)
@@ -2361,6 +2408,9 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_line_pause.setEnabled(is_concat)
         self.spin_padding.setEnabled(uses_orig)
         self.chk_burn_subtitles.setEnabled(is_video)
+        self.chk_use_ass.setEnabled(
+            is_video and self.chk_burn_subtitles.isChecked()
+        )
 
         ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         pattern_preview = " → ".join(
@@ -2371,11 +2421,14 @@ class ExportMediaClipsDialog(QDialog):
         )
         lead_ms = self.spin_leading_silence.value()
         lead_note = f"{lead_ms}ms leading silence + " if lead_ms > 0 else ""
-        video_note = (
-            " with burned subtitles"
-            if is_video and self.chk_burn_subtitles.isChecked()
-            else ""
-        )
+        if is_video and self.chk_burn_subtitles.isChecked():
+            video_note = (
+                " with custom-styled burned subtitles"
+                if self.chk_use_ass.isChecked()
+                else " with burned subtitles"
+            )
+        else:
+            video_note = ""
 
         if is_concat:
             lp = self.spin_line_pause.value()
@@ -2405,6 +2458,7 @@ class ExportMediaClipsDialog(QDialog):
             "tts_voice": str(self.combo_voice.currentData() or ""),
             "tts_config": tts_settings_snapshot(),
             "burn_subtitles": self.chk_burn_subtitles.isChecked(),
+            "use_ass_styling": self.chk_use_ass.isChecked(),
         }
 
 
