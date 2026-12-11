@@ -2514,10 +2514,6 @@ class MediaExportWorker(QThread):
 # --- Export Media Clips Options Dialog ---
 
 class ExportMediaClipsDialog(QDialog):
-    MODES = [
-        ("Single concatenated file", "concat"),
-        ("Separate files (one per line)", "separate"),
-    ]
     SEQUENCES = [
         ("Original Only", ["orig"]),
         ("Original → Pause → Translation (TTS)", ["orig", "pause", "trans"]),
@@ -2538,11 +2534,12 @@ class ExportMediaClipsDialog(QDialog):
         line_count: int,
         has_translations: bool,
         translation_locale: str = "",
+        media_is_video: bool = False,
         parent=None
     ):
         super().__init__(parent)
         self.setWindowTitle("Export Media Clips")
-        self.resize(500, 390)
+        self.resize(760, 480)
         self._line_count = line_count
         self._translation_locale = translation_locale
 
@@ -2552,15 +2549,17 @@ class ExportMediaClipsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
 
-        self.combo_mode = QComboBox()
-        for label, mode in self.MODES:
-            self.combo_mode.addItem(label, mode)
-        self.combo_mode.setCurrentIndex(0)
+        self.chk_concatenate = QCheckBox("Concatenate final clips into a single file")
+        self.chk_concatenate.setChecked(False)
+        self.chk_concatenate.setToolTip(
+            "Checked: export one combined file. "
+            "Unchecked: export one file per subtitle line."
+        )
 
         self.combo_sequence = QComboBox()
         for label, tokens in self.SEQUENCES:
             self.combo_sequence.addItem(label, tokens)
-        self.combo_sequence.setCurrentIndex(2)
+        self.combo_sequence.setCurrentIndex(0)
 
         self.combo_voice = QComboBox()
         self._populate_voice_combo()
@@ -2586,7 +2585,10 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_format = QComboBox()
         for label, ext in self.FORMATS:
             self.combo_format.addItem(label, ext)
-        self.combo_format.setCurrentIndex(max(0, self.combo_format.findData("mp3")))
+        default_ext = "mp4" if media_is_video else "mp3"
+        self.combo_format.setCurrentIndex(
+            max(0, self.combo_format.findData(default_ext))
+        )
 
         self.spin_padding = QSpinBox()
         self.spin_padding.setRange(0, 5000)
@@ -2615,20 +2617,11 @@ class ExportMediaClipsDialog(QDialog):
         self.btn_configure_tts.clicked.connect(self._configure_tts)
         voice_layout.addWidget(self.btn_configure_tts)
 
-        form.addRow("Export Mode:", self.combo_mode)
-        form.addRow("Line Sequence:", self.combo_sequence)
-        form.addRow("TTS Voice:", voice_row)
-        form.addRow("Leading Silence:", self.spin_leading_silence)
-        form.addRow("Between-Segment Pause:", self.spin_seg_pause)
-        form.addRow("Between-Line Pause:", self.spin_line_pause)
-        form.addRow("Media Format:", self.combo_format)
-        form.addRow("Original Trim Padding:", self.spin_padding)
-        form.addRow("", self.chk_burn_subtitles)
-        form.addRow("", self.chk_use_ass)
-
         self.info_label = QLabel("")
         self.info_label.setWordWrap(True)
-        self.info_label.setStyleSheet(f"color: {get_theme_colors()['muted_text']}; font-size: 12px;")
+        self.info_label.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
 
         self.lbl_voice_status = QLabel("")
         self.lbl_voice_status.setWordWrap(True)
@@ -2636,18 +2629,66 @@ class ExportMediaClipsDialog(QDialog):
             f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
         )
 
+        columns = QHBoxLayout()
+        columns.setSpacing(12)
+        left_column = QVBoxLayout()
+        left_column.setSpacing(10)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(10)
+
+        output_group = QGroupBox("Output")
+        output_form = QFormLayout(output_group)
+        output_form.setSpacing(8)
+        output_form.addRow("", self.chk_concatenate)
+        output_form.addRow("Media Format:", self.combo_format)
+        output_form.addRow("Between-Line Pause:", self.spin_line_pause)
+        left_column.addWidget(output_group)
+
+        sequence_group = QGroupBox("Line Sequence")
+        sequence_form = QFormLayout(sequence_group)
+        sequence_form.setSpacing(8)
+        sequence_form.addRow("Line Sequence:", self.combo_sequence)
+        sequence_form.addRow("TTS Voice:", voice_row)
+        sequence_form.addRow("", self.lbl_voice_status)
+        sequence_form.addRow("Between-Segment Pause:", self.spin_seg_pause)
+        left_column.addWidget(sequence_group)
+
+        timing_group = QGroupBox("Timing and Padding")
+        timing_form = QFormLayout(timing_group)
+        timing_form.setSpacing(8)
+        timing_form.addRow("Leading Silence:", self.spin_leading_silence)
+        timing_form.addRow("Original Trim Padding:", self.spin_padding)
+        right_column.addWidget(timing_group)
+
+        self.video_group = QGroupBox("Video Subtitles")
+        video_form = QFormLayout(self.video_group)
+        video_form.setSpacing(8)
+        video_form.addRow("", self.chk_burn_subtitles)
+        video_form.addRow("", self.chk_use_ass)
+        video_hint = QLabel("Applies to MP4, MKV, and WebM formats only.")
+        video_hint.setWordWrap(True)
+        video_hint.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        video_form.addRow("", video_hint)
+        right_column.addWidget(self.video_group)
+
+        left_column.addStretch()
+        right_column.addStretch()
+        columns.addLayout(left_column, 1)
+        columns.addLayout(right_column, 1)
+
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
 
-        layout.addLayout(form)
-        layout.addWidget(self.lbl_voice_status)
+        layout.addLayout(columns)
         layout.addWidget(self.info_label)
         layout.addWidget(self.buttons)
 
-        self.combo_mode.currentIndexChanged.connect(self._update_state)
+        self.chk_concatenate.toggled.connect(self._update_state)
         self.combo_sequence.currentIndexChanged.connect(self._update_state)
         self.combo_format.currentIndexChanged.connect(self._update_state)
         self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
@@ -2732,7 +2773,7 @@ class ExportMediaClipsDialog(QDialog):
         )
 
     def _update_state(self, *_args):
-        mode = str(self.combo_mode.currentData())
+        mode = "concat" if self.chk_concatenate.isChecked() else "separate"
         tokens: list[str] = self.combo_sequence.currentData()
         ext = str(self.combo_format.currentData())
 
@@ -2746,6 +2787,7 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_seg_pause.setEnabled(uses_seg_pause)
         self.spin_line_pause.setEnabled(is_concat)
         self.spin_padding.setEnabled(uses_orig)
+        self.video_group.setEnabled(is_video)
         self.chk_burn_subtitles.setEnabled(is_video)
         self.chk_use_ass.setEnabled(
             is_video and self.chk_burn_subtitles.isChecked()
@@ -2776,17 +2818,17 @@ class ExportMediaClipsDialog(QDialog):
                 f"{lead_note}[{pattern_preview}]{lp_note} → single .{ext} file "
                 f"({self._line_count} lines){video_note}."
             )
-            ok_btn.setText("Choose File & Export")
+            ok_btn.setText("Choose File and Export")
         else:
             self.info_label.setText(
                 f"Per file: {lead_note}{pattern_preview} → {self._line_count} "
                 f"separate .{ext} files{video_note}."
             )
-            ok_btn.setText("Choose Folder & Export")
+            ok_btn.setText("Choose Folder and Export")
 
     def get_options(self) -> dict:
         return {
-            "mode": str(self.combo_mode.currentData()),
+            "mode": "concat" if self.chk_concatenate.isChecked() else "separate",
             "sequence": list(self.combo_sequence.currentData()),
             "ext": str(self.combo_format.currentData()),
             "leading_silence_ms": self.spin_leading_silence.value(),
@@ -9035,10 +9077,15 @@ class SubtitleEditor(QMainWindow):
                     return
 
         has_translations = any(s.get("translation", "").strip() for s in self.subtitles)
+        media_is_video = bool(
+            self.media_path
+            and os.path.splitext(self.media_path)[1].lower() in VIDEO_EXTENSIONS
+        )
         dlg = ExportMediaClipsDialog(
             line_count=len(self.subtitles),
             has_translations=has_translations,
             translation_locale=self.translation_locale,
+            media_is_video=media_is_video,
             parent=self
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
