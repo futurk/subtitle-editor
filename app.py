@@ -1465,6 +1465,164 @@ def apply_table_theme(table: QTableWidget):
     """)
 
 
+# --- Line Sequence Model ---
+
+SEQUENCE_ORIGINAL = "original"
+SEQUENCE_TRANSLATION = "translation_tts"
+SEQUENCE_SILENCE = "silence"
+
+BUILTIN_SEQUENCES: list[tuple[str, list[dict]]] = [
+    (
+        "Original Only",
+        [{"type": SEQUENCE_ORIGINAL, "speed": 1.0}],
+    ),
+    (
+        "Original → Pause → Translation (TTS)",
+        [
+            {"type": SEQUENCE_ORIGINAL, "speed": 1.0},
+            {"type": SEQUENCE_SILENCE, "duration_ms": 1000},
+            {"type": SEQUENCE_TRANSLATION, "speed": 1.0},
+        ],
+    ),
+    (
+        "Original → Pause → Translation (TTS) → Pause → Original",
+        [
+            {"type": SEQUENCE_ORIGINAL, "speed": 1.0},
+            {"type": SEQUENCE_SILENCE, "duration_ms": 1000},
+            {"type": SEQUENCE_TRANSLATION, "speed": 1.0},
+            {"type": SEQUENCE_SILENCE, "duration_ms": 1000},
+            {"type": SEQUENCE_ORIGINAL, "speed": 1.0},
+        ],
+    ),
+    (
+        "Translation (TTS) Only",
+        [{"type": SEQUENCE_TRANSLATION, "speed": 1.0}],
+    ),
+]
+
+
+def normalize_sequence_steps(steps) -> list[dict]:
+    """Normalizes new step dicts and legacy token strings."""
+    if not isinstance(steps, (list, tuple)):
+        return [{"type": SEQUENCE_ORIGINAL, "speed": 1.0}]
+
+    normalized: list[dict] = []
+    for step in steps:
+        if isinstance(step, str):
+            if step == "orig":
+                normalized.append({"type": SEQUENCE_ORIGINAL, "speed": 1.0})
+            elif step == "trans":
+                normalized.append({"type": SEQUENCE_TRANSLATION, "speed": 1.0})
+            elif step == "pause":
+                normalized.append({"type": SEQUENCE_SILENCE, "duration_ms": 1000})
+            continue
+        if not isinstance(step, dict):
+            continue
+        step_type = str(step.get("type", "")).strip()
+        if step_type not in (
+            SEQUENCE_ORIGINAL, SEQUENCE_TRANSLATION, SEQUENCE_SILENCE
+        ):
+            continue
+        if step_type == SEQUENCE_SILENCE:
+            try:
+                duration_ms = int(step.get("duration_ms", 1000))
+            except (TypeError, ValueError):
+                duration_ms = 1000
+            normalized.append({
+                "type": SEQUENCE_SILENCE,
+                "duration_ms": max(0, min(30000, duration_ms)),
+            })
+        else:
+            try:
+                speed = float(step.get("speed", 1.0))
+            except (TypeError, ValueError):
+                speed = 1.0
+            normalized.append({
+                "type": step_type,
+                "speed": min(4.0, max(0.25, speed)),
+            })
+
+    if not normalized:
+        normalized = [{"type": SEQUENCE_ORIGINAL, "speed": 1.0}]
+    return normalized
+
+
+def sequence_has_type(sequence: list[dict], step_type: str) -> bool:
+    return any(step.get("type") == step_type for step in sequence)
+
+
+def sequence_preview(sequence: list[dict]) -> str:
+    labels = []
+    for step in normalize_sequence_steps(sequence):
+        step_type = step["type"]
+        if step_type == SEQUENCE_ORIGINAL:
+            labels.append(
+                ("" if abs(step["speed"] - 1.0) < 1e-6 else f"{step['speed']:.2f}x ")
+                + "Original"
+            )
+        elif step_type == SEQUENCE_TRANSLATION:
+            labels.append(
+                ("" if abs(step["speed"] - 1.0) < 1e-6 else f"{step['speed']:.2f}x ")
+                + "Translation TTS"
+            )
+        else:
+            labels.append(f"Silence {step['duration_ms']}ms")
+    return " → ".join(labels)
+
+
+def atempo_filter(speed: float) -> str:
+    """Returns a comma-prefixed atempo chain for the given speed multiplier."""
+    speed = min(4.0, max(0.25, float(speed)))
+    if abs(speed - 1.0) < 1e-6:
+        return ""
+    filters: list[str] = []
+    remaining = speed
+    while remaining < 0.5 - 1e-9:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    while remaining > 2.0 + 1e-9:
+        filters.append("atempo=2.0")
+        remaining /= 2.0
+    filters.append(f"atempo={remaining:.6f}")
+    return "," + ",".join(filters)
+
+
+def load_custom_sequences() -> dict[str, list[dict]]:
+    try:
+        raw = _app_settings().value("sequences/custom", "")
+    except Exception:
+        return {}
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+    else:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    result: dict[str, list[dict]] = {}
+    for name, steps in data.items():
+        clean_name = str(name).strip()
+        if clean_name:
+            result[clean_name] = normalize_sequence_steps(steps)
+    return result
+
+
+def save_custom_sequences(sequences: dict[str, list[dict]]):
+    payload = {
+        str(name).strip(): normalize_sequence_steps(steps)
+        for name, steps in sequences.items()
+        if str(name).strip()
+    }
+    settings = _app_settings()
+    settings.setValue("sequences/custom", json.dumps(payload, ensure_ascii=False))
+    settings.sync()
+
+
 # --- Background Media Export Worker (QThread) ---
 
 class MediaExportWorker(QThread):
@@ -1495,11 +1653,10 @@ class MediaExportWorker(QThread):
 
     def run(self):
         mode = self.options["mode"]                         # "separate" | "concat"
-        sequence = self.options["sequence"]                 # list of tokens: ["orig", "pause", "trans"]
+        sequence = normalize_sequence_steps(self.options["sequence"])
         ext = self.options["ext"]                           # "wav" | "mp3" | "m4a"
         leading_silence_sec = self.options["leading_silence_ms"] / 1000.0
         padding_sec = self.options["padding_ms"] / 1000.0
-        seg_pause_sec = self.options["seg_pause_ms"] / 1000.0
         line_pause_sec = self.options["line_pause_ms"] / 1000.0
         tts_locale = self.options["tts_locale"]
         tts_voice = self.options["tts_voice"]
@@ -1507,8 +1664,8 @@ class MediaExportWorker(QThread):
         burn_subtitles = bool(self.options.get("burn_subtitles", True))
         use_ass_styling = bool(self.options.get("use_ass_styling", True))
 
-        needs_orig = "orig" in sequence
-        needs_trans = "trans" in sequence
+        needs_orig = sequence_has_type(sequence, SEQUENCE_ORIGINAL)
+        needs_trans = sequence_has_type(sequence, SEQUENCE_TRANSLATION)
         is_video = ext in VIDEO_EXPORT_FORMATS
 
         codec_args = {
@@ -1581,7 +1738,7 @@ class MediaExportWorker(QThread):
                     self.export_cancelled.emit()
                     return
 
-            # Stage 1: Synthesize offline TTS WAV files if sequence uses "trans"
+            # Stage 1: Synthesize offline TTS WAV files if the sequence uses them.
             if needs_trans:
                 stage_start = step
                 stage_end = step + len(items)
@@ -1669,26 +1826,32 @@ class MediaExportWorker(QThread):
                         audio_path = os.path.join(
                             tmp_dir, f"line_{idx:05d}.wav"
                         )
+                        line_media = source_audio_path or self.media_path
                         self._render_single_line_file(
                             item,
                             sequence,
                             leading_silence_sec,
-                            seg_pause_sec,
                             ["-c:a", "pcm_s16le"],
                             audio_path,
-                            source_audio_path or self.media_path
+                            line_media
                         )
                         if not os.path.isfile(audio_path):
+                            continue
+                        step_durations = self._line_step_durations(
+                            item, sequence, line_media
+                        )
+                        if not step_durations:
                             continue
                         step += 1
                         self.progress_updated.emit(
                             step, total_steps,
                             f"Rendering video for line {idx}/{len(items)}..."
                         )
-                        self._render_video_segment(
-                            item, audio_path, out_file, ext,
+                        self._render_video_line(
+                            item, step_durations, audio_path, out_file, ext,
                             video_info, artwork_path, burn_subtitles,
-                            use_ass_styling, tmp_dir, idx
+                            use_ass_styling, tmp_dir, idx,
+                            leading_silence_sec
                         )
                     else:
                         step += 1
@@ -1697,7 +1860,7 @@ class MediaExportWorker(QThread):
                             f"Rendering clip ({idx}/{len(items)})..."
                         )
                         self._render_single_line_file(
-                            item, sequence, leading_silence_sec, seg_pause_sec,
+                            item, sequence, leading_silence_sec,
                             codec_args, out_file,
                             source_audio_path or self.media_path
                         )
@@ -1733,19 +1896,23 @@ class MediaExportWorker(QThread):
                         audio_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.wav"
                         )
+                        line_media = source_audio_path or self.media_path
                         self._render_single_line_file(
                             item,
                             sequence,
                             0.0,
-                            seg_pause_sec,
                             ["-c:a", "pcm_s16le"],
                             audio_path,
-                            source_audio_path or self.media_path
+                            line_media
                         )
                         if not os.path.isfile(audio_path):
                             continue
 
-                        duration = self._wav_duration(audio_path)
+                        step_durations = self._line_step_durations(
+                            item, sequence, line_media
+                        )
+                        if not step_durations:
+                            continue
                         step += 1
                         self.progress_updated.emit(
                             step, total_steps,
@@ -1754,8 +1921,8 @@ class MediaExportWorker(QThread):
                         segment_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.{ext}"
                         )
-                        self._render_video_segment(
-                            item, audio_path, segment_path, ext,
+                        self._render_video_line(
+                            item, step_durations, audio_path, segment_path, ext,
                             video_info, artwork_path, burn_subtitles,
                             use_ass_styling, tmp_dir, row_idx
                         )
@@ -1811,7 +1978,6 @@ class MediaExportWorker(QThread):
                             item,
                             sequence,
                             0.0,
-                            seg_pause_sec,
                             ["-c:a", "pcm_s16le"],
                             segment_path,
                             source_audio_path or self.media_path
@@ -2104,9 +2270,76 @@ class MediaExportWorker(QThread):
                 )
         return path
 
-    def _render_video_segment(
+    def _line_step_durations(
         self,
         item: dict,
+        sequence: list[dict],
+        media_path: str
+    ) -> list[tuple[dict, float]]:
+        """Returns effective (step, duration) pairs for one line."""
+        has_media = bool(
+            media_path and os.path.isfile(media_path)
+        )
+        result: list[tuple[dict, float]] = []
+        for step in normalize_sequence_steps(sequence):
+            step_type = step["type"]
+            duration = 0.0
+            if step_type == SEQUENCE_SILENCE:
+                duration = step["duration_ms"] / 1000.0
+            elif step_type == SEQUENCE_ORIGINAL:
+                if not item.get("has_orig") or not has_media:
+                    continue
+                clip_duration = max(0.0, item["end"] - item["start"])
+                duration = clip_duration / step["speed"]
+            elif step_type == SEQUENCE_TRANSLATION:
+                if not item.get("tts_wav"):
+                    continue
+                tts_duration = self._wav_duration(item["tts_wav"])
+                duration = tts_duration / step["speed"]
+            if duration > 0.001:
+                result.append((step, duration))
+        return result
+
+    def _extract_frame(
+        self,
+        timestamp: float,
+        tmp_dir: str,
+        tag: int
+    ) -> str:
+        if not self.media_path or not os.path.isfile(self.media_path):
+            return ""
+        path = os.path.join(
+            tmp_dir,
+            f"frame_{tag:05d}_{int(round(max(0.0, timestamp) * 1000)):09d}.png"
+        )
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{max(0.0, timestamp):.3f}",
+            "-i", os.path.abspath(self.media_path),
+            "-frames:v", "1",
+            "-c:v", "png",
+            path,
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return ""
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+        return ""
+
+    def _render_video_line(
+        self,
+        item: dict,
+        step_durations: list[tuple[dict, float]],
         audio_path: str,
         out_file: str,
         ext: str,
@@ -2115,13 +2348,32 @@ class MediaExportWorker(QThread):
         burn_subtitles: bool,
         use_ass_styling: bool,
         tmp_dir: str,
-        tag: int
+        tag: int,
+        leading_silence_sec: float = 0.0
     ):
-        duration = self._wav_duration(audio_path)
+        """Builds one line video from sequence steps and the line audio."""
+        steps = list(step_durations)
+        if leading_silence_sec > 0.01:
+            steps.insert(
+                0,
+                (
+                    {
+                        "type": SEQUENCE_SILENCE,
+                        "duration_ms": int(leading_silence_sec * 1000),
+                    },
+                    leading_silence_sec,
+                )
+            )
+        duration = sum(step_duration for _step, step_duration in steps)
         if duration <= 0.01:
             raise RuntimeError("The generated audio segment is empty.")
 
-        real_video = bool(video_info and not video_info.get("attached_pic"))
+        real_video = bool(
+            video_info
+            and not video_info.get("attached_pic")
+            and self.media_path
+            and os.path.isfile(self.media_path)
+        )
         if real_video:
             width = int(video_info.get("width") or DEFAULT_VIDEO_WIDTH)
             height = int(video_info.get("height") or DEFAULT_VIDEO_HEIGHT)
@@ -2133,101 +2385,157 @@ class MediaExportWorker(QThread):
         width = max(2, width - (width % 2))
         height = max(2, height - (height % 2))
 
-        def build_command(use_source: bool) -> list[str]:
-            filters: list[str] = ["setpts=PTS-STARTPTS", f"fps={fps:g}"]
-            if use_source and video_info:
-                filters.extend([
-                    f"scale={width}:{height}",
-                    "format=yuv420p",
-                ])
-                clip_start = max(0.0, float(item["start"]))
-                clip_end = max(clip_start + 0.001, float(item["end"]))
-                clip_duration = clip_end - clip_start
-                if duration > clip_duration:
-                    filters.append(
-                        "tpad=stop_mode=clone:"
-                        f"stop_duration={duration - clip_duration + 0.1:.3f}"
-                    )
-                filters.append(f"trim=duration={duration:.3f}")
-                filters.append("setpts=PTS-STARTPTS")
-                inputs = [
-                    "-ss", f"{clip_start:.3f}",
-                    "-t", f"{clip_duration:.3f}",
-                    "-i", os.path.abspath(self.media_path),
-                ]
+        if burn_subtitles:
+            if use_ass_styling:
+                subtitle_filter = self._burn_filter_ass(
+                    item, duration, width, height, tmp_dir, tag
+                )
             else:
-                if artwork_path and os.path.isfile(artwork_path):
-                    inputs = [
-                        "-loop", "1",
-                        "-i", os.path.abspath(artwork_path),
-                    ]
-                    filters = [
-                        f"scale={width}:{height}:"
-                        "force_original_aspect_ratio=decrease",
-                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black",
-                        "setsar=1",
-                        f"fps={fps:g}",
-                        "format=yuv420p",
-                        f"trim=duration={duration:.3f}",
-                    ]
-                else:
-                    inputs = [
-                        "-f", "lavfi",
-                        "-i",
-                        f"color=c=black:s={width}x{height}:r={fps:g}:d={duration:.3f}",
-                    ]
-                    filters = [f"fps={fps:g}", "format=yuv420p"]
+                subtitle_filter = self._burn_filter_srt(
+                    item, duration, height, tmp_dir, tag
+                )
+        else:
+            subtitle_filter = ""
 
-            if burn_subtitles:
-                if use_ass_styling:
-                    ass_path = self._write_burn_ass(
-                        item, duration, width, height, tmp_dir, tag
+        def still_timestamp(step_index: int) -> float:
+            previous_original = None
+            for idx in range(step_index - 1, -1, -1):
+                if steps[idx][0]["type"] == SEQUENCE_ORIGINAL:
+                    previous_original = idx
+                    break
+            if previous_original is not None:
+                return max(0.0, float(item["end"]) - 0.04)
+            next_original = None
+            for idx in range(step_index, len(steps)):
+                if steps[idx][0]["type"] == SEQUENCE_ORIGINAL:
+                    next_original = idx
+                    break
+            if next_original is not None:
+                return max(0.0, float(item["start"]) + 0.04)
+            return max(0.0, float(item["start"]))
+
+        def build_command(use_source: bool) -> list[str]:
+            inputs: list[str] = []
+            input_count = 0
+            filter_parts: list[str] = []
+            labels: list[str] = []
+
+            for index, (step, step_duration) in enumerate(steps):
+                label = f"[v{index}]"
+                step_type = step["type"]
+                use_clip = (
+                    use_source
+                    and real_video
+                    and step_type == SEQUENCE_ORIGINAL
+                )
+
+                if use_clip:
+                    clip_start = max(0.0, float(item["start"]))
+                    clip_end = max(clip_start + 0.001, float(item["end"]))
+                    speed = max(0.25, min(4.0, float(step.get("speed", 1.0))))
+                    inputs.extend([
+                        "-ss", f"{clip_start:.3f}",
+                        "-t", f"{clip_end - clip_start:.3f}",
+                        "-i", os.path.abspath(self.media_path),
+                    ])
+                    source_index = input_count
+                    input_count += 1
+                    filter_parts.append(
+                        f"[{source_index}:v]"
+                        f"setpts=(PTS-STARTPTS)/{speed:.6f},"
+                        f"fps={fps:g},"
+                        f"scale={width}:{height},"
+                        "format=yuv420p,"
+                        "tpad=stop_mode=clone:stop_duration=0.5,"
+                        f"trim=duration={step_duration:.3f},"
+                        f"setpts=PTS-STARTPTS{label}"
                     )
-                    if ass_path:
-                        filters.append(f"ass={os.path.basename(ass_path)}")
                 else:
-                    srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
-                    if srt_path:
-                        font_size = max(18, int(height / 28))
-                        margin = max(20, int(height * 0.04))
-                        style = (
-                            "FontName=DejaVu Sans,"
-                            f"FontSize={font_size},"
-                            "PrimaryColour=&H00FFFFFF,"
-                            "OutlineColour=&H00000000,"
-                            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
-                            f"MarginV={margin}"
+                    still_path = ""
+                    if use_source and real_video:
+                        still_path = self._extract_frame(
+                            still_timestamp(index), tmp_dir, tag
                         )
-                        filters.append(
-                            f"subtitles={os.path.basename(srt_path)}:"
-                            f"force_style='{style}'"
+                    if not still_path and artwork_path and os.path.isfile(artwork_path):
+                        still_path = artwork_path
+
+                    if still_path:
+                        inputs.extend([
+                            "-loop", "1",
+                            "-framerate", f"{fps:g}",
+                            "-i", os.path.abspath(still_path),
+                        ])
+                        source_index = input_count
+                        input_count += 1
+                        filter_parts.append(
+                            f"[{source_index}:v]"
+                            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                            "setsar=1,"
+                            f"fps={fps:g},"
+                            "format=yuv420p,"
+                            f"trim=duration={step_duration:.3f},"
+                            f"setpts=PTS-STARTPTS{label}"
                         )
+                    else:
+                        inputs.extend([
+                            "-f", "lavfi",
+                            "-i",
+                            f"color=c=black:s={width}x{height}:r={fps:g}:"
+                            f"d={step_duration:.3f}",
+                        ])
+                        source_index = input_count
+                        input_count += 1
+                        filter_parts.append(
+                            f"[{source_index}:v]"
+                            f"fps={fps:g},"
+                            "format=yuv420p,"
+                            f"trim=duration={step_duration:.3f},"
+                            f"setpts=PTS-STARTPTS{label}"
+                        )
+
+                labels.append(label)
+
+            if len(labels) == 1:
+                video_label = labels[0]
+            else:
+                video_label = "[vcat]"
+                filter_parts.append(
+                    f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{video_label}"
+                )
+
+            if subtitle_filter:
+                output_label = "[vout]"
+                filter_parts.append(
+                    f"{video_label}{subtitle_filter}{output_label}"
+                )
+            else:
+                output_label = video_label
+
+            inputs.extend(["-i", audio_path])
+            audio_index = input_count
 
             return [
                 "ffmpeg", "-y", "-v", "error",
                 *inputs,
-                "-i", audio_path,
-                "-filter_complex", f"[0:v]{','.join(filters)}[v]",
-                "-map", "[v]",
-                "-map", "1:a",
+                "-filter_complex", ";".join(filter_parts),
+                "-map", output_label,
+                "-map", f"{audio_index}:a",
                 *self._video_codec_args(ext),
-                "-shortest",
+                "-t", f"{duration:.6f}",
                 out_file,
             ]
 
-        use_source = bool(
-            real_video and self.media_path and os.path.isfile(self.media_path)
-        )
         try:
             subprocess.run(
-                build_command(use_source),
+                build_command(real_video),
                 check=True,
                 cwd=tmp_dir,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
         except subprocess.CalledProcessError:
-            if not use_source:
+            if not real_video:
                 raise
             subprocess.run(
                 build_command(False),
@@ -2236,6 +2544,48 @@ class MediaExportWorker(QThread):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+
+    def _burn_filter_ass(
+        self,
+        item: dict,
+        duration: float,
+        width: int,
+        height: int,
+        tmp_dir: str,
+        tag: int
+    ) -> str:
+        ass_path = self._write_burn_ass(
+            item, duration, width, height, tmp_dir, tag
+        )
+        if not ass_path:
+            return ""
+        return f"ass={os.path.basename(ass_path)}"
+
+    def _burn_filter_srt(
+        self,
+        item: dict,
+        duration: float,
+        height: int,
+        tmp_dir: str,
+        tag: int
+    ) -> str:
+        srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
+        if not srt_path:
+            return ""
+        font_size = max(18, int(height / 28))
+        margin = max(20, int(height * 0.04))
+        style = (
+            "FontName=DejaVu Sans,"
+            f"FontSize={font_size},"
+            "PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,"
+            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
+            f"MarginV={margin}"
+        )
+        return (
+            f"subtitles={os.path.basename(srt_path)}:"
+            f"force_style='{style}'"
+        )
 
     def _render_black_video(
         self,
@@ -2408,21 +2758,22 @@ class MediaExportWorker(QThread):
     def _render_single_line_file(
         self,
         item: dict,
-        sequence: list[str],
+        sequence: list[dict],
         leading_silence_sec: float,
-        seg_pause_sec: float,
         codec_args: list[str],
         out_file: str,
         media_path: str
     ):
+        sequence = normalize_sequence_steps(sequence)
         inputs: list[str] = []
         media_idx = -1
         tts_idx = -1
 
-        if "orig" in sequence and item["has_orig"]:
+        has_media = bool(media_path and os.path.isfile(media_path))
+        if sequence_has_type(sequence, SEQUENCE_ORIGINAL) and item["has_orig"] and has_media:
             media_idx = len(inputs) // 2
             inputs.extend(["-i", media_path])
-        if "trans" in sequence and item["tts_wav"]:
+        if sequence_has_type(sequence, SEQUENCE_TRANSLATION) and item["tts_wav"]:
             tts_idx = len(inputs) // 2
             inputs.extend(["-i", item["tts_wav"]])
 
@@ -2430,26 +2781,49 @@ class MediaExportWorker(QThread):
         concat_labels: list[str] = []
 
         if leading_silence_sec > 0:
-            filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]")
+            filter_parts.append(
+                f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]"
+            )
             concat_labels.append("[lead]")
 
-        for step_i, token in enumerate(sequence):
-            if token == "pause" and seg_pause_sec > 0:
+        for step_i, step in enumerate(sequence):
+            step_type = step["type"]
+            if step_type == SEQUENCE_SILENCE:
+                duration_sec = step["duration_ms"] / 1000.0
+                if duration_sec <= 0:
+                    continue
                 lbl = f"[p{step_i}]"
-                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_pause_sec:.3f}{lbl}")
-                concat_labels.append(lbl)
-            elif token == "orig" and media_idx >= 0:
-                lbl = f"[o{step_i}]"
                 filter_parts.append(
-                    f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
-                    f"aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS{lbl}"
+                    f"anullsrc=r=44100:cl=stereo:d={duration_sec:.3f}{lbl}"
                 )
                 concat_labels.append(lbl)
-            elif token == "trans" and tts_idx >= 0:
+            elif step_type == SEQUENCE_ORIGINAL and media_idx >= 0:
+                lbl = f"[o{step_i}]"
+                speed = step.get("speed", 1.0)
+                duration_sec = (
+                    max(0.0, item["end"] - item["start"]) / speed
+                )
+                filter_parts.append(
+                    f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
+                    "aresample=44100,aformat=channel_layouts=stereo,"
+                    "asetpts=PTS-STARTPTS"
+                    f"{atempo_filter(speed)},"
+                    "apad,"
+                    f"atrim=duration={duration_sec:.6f},"
+                    f"asetpts=PTS-STARTPTS{lbl}"
+                )
+                concat_labels.append(lbl)
+            elif step_type == SEQUENCE_TRANSLATION and tts_idx >= 0:
                 lbl = f"[t{step_i}]"
+                speed = step.get("speed", 1.0)
+                duration_sec = self._wav_duration(item["tts_wav"]) / speed
                 filter_parts.append(
                     f"[{tts_idx}:a]aresample=44100,"
-                    f"aformat=channel_layouts=stereo,"
+                    "aformat=channel_layouts=stereo,"
+                    "asetpts=PTS-STARTPTS"
+                    f"{atempo_filter(speed)},"
+                    "apad,"
+                    f"atrim=duration={duration_sec:.6f},"
                     f"asetpts=PTS-STARTPTS{lbl}"
                 )
                 concat_labels.append(lbl)
@@ -2511,15 +2885,300 @@ class MediaExportWorker(QThread):
         subprocess.run(cmd, check=True)
 
 
+# --- Line Sequence Editor Dialog ---
+
+class LineSequenceDialog(QDialog):
+    STEP_TYPES = [
+        ("Original audio", SEQUENCE_ORIGINAL),
+        ("Translation TTS", SEQUENCE_TRANSLATION),
+        ("Silence", SEQUENCE_SILENCE),
+    ]
+
+    def __init__(self, steps: list[dict], saved_name: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Line Sequence")
+        self.resize(640, 460)
+        self._saved_name = saved_name.strip()
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        self.name_label = QLabel("")
+        self.name_label.setStyleSheet("font-weight: bold;")
+        layout.addWidget(self.name_label)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Step", "Speed", "Silence"])
+        self.table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        apply_table_theme(self.table)
+        layout.addWidget(self.table, stretch=1)
+
+        buttons_row = QHBoxLayout()
+        self.btn_add = QPushButton("Add Step")
+        self.btn_remove = QPushButton("Remove")
+        self.btn_up = QPushButton("Move Up")
+        self.btn_down = QPushButton("Move Down")
+        for button in (self.btn_add, self.btn_remove, self.btn_up, self.btn_down):
+            buttons_row.addWidget(button)
+        buttons_row.addStretch()
+        layout.addLayout(buttons_row)
+
+        save_row = QHBoxLayout()
+        self.btn_preset = QPushButton("Load Preset...")
+        self.btn_save = QPushButton("Save As...")
+        self.btn_delete = QPushButton("Delete Saved")
+        for button in (self.btn_preset, self.btn_save, self.btn_delete):
+            save_row.addWidget(button)
+        save_row.addStretch()
+        layout.addLayout(save_row)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        layout.addWidget(self.summary_label)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.btn_add.clicked.connect(self._add_step)
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_up.clicked.connect(lambda: self._move_selected(-1))
+        self.btn_down.clicked.connect(lambda: self._move_selected(1))
+        self.btn_preset.clicked.connect(self._load_preset)
+        self.btn_save.clicked.connect(self._save_as)
+        self.btn_delete.clicked.connect(self._delete_saved)
+
+        self._populate(normalize_sequence_steps(steps))
+        self._update_name_label()
+
+    def _update_name_label(self):
+        if self._saved_name:
+            self.name_label.setText(f"Custom sequence: {self._saved_name}")
+        else:
+            self.name_label.setText("Unsaved custom sequence")
+        self.btn_delete.setEnabled(bool(self._saved_name))
+
+    def _populate(self, steps: list[dict]):
+        self.table.setUpdatesEnabled(False)
+        self.table.setRowCount(0)
+        for step in normalize_sequence_steps(steps):
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            combo = QComboBox()
+            for label, value in self.STEP_TYPES:
+                combo.addItem(label, value)
+            index = combo.findData(step["type"])
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            self.table.setCellWidget(row, 0, combo)
+
+            speed = QDoubleSpinBox()
+            speed.setRange(0.25, 4.0)
+            speed.setDecimals(2)
+            speed.setSingleStep(0.05)
+            speed.setSuffix("x")
+            speed.setValue(float(step.get("speed", 1.0)))
+            speed.setToolTip(
+                "Playback speed for this step. Applies to audio and source video."
+            )
+            self.table.setCellWidget(row, 1, speed)
+
+            silence = QSpinBox()
+            silence.setRange(0, 30000)
+            silence.setSingleStep(100)
+            silence.setSuffix(" ms")
+            silence.setValue(int(step.get("duration_ms", 1000)))
+            silence.setToolTip("Silence duration for this step.")
+            self.table.setCellWidget(row, 2, silence)
+
+            combo.currentIndexChanged.connect(
+                lambda _idx, r=row: self._update_row_state(r)
+            )
+            speed.valueChanged.connect(self._refresh_summary)
+            silence.valueChanged.connect(self._refresh_summary)
+            self._update_row_state(row, refresh=False)
+
+        self.table.setUpdatesEnabled(True)
+        self._refresh_summary()
+
+    def _update_row_state(self, row: int, refresh: bool = True):
+        combo = self.table.cellWidget(row, 0)
+        speed = self.table.cellWidget(row, 1)
+        silence = self.table.cellWidget(row, 2)
+        if combo is None or speed is None or silence is None:
+            return
+        step_type = str(combo.currentData())
+        is_silence = step_type == SEQUENCE_SILENCE
+        speed.setEnabled(not is_silence)
+        silence.setEnabled(is_silence)
+        if refresh:
+            self._refresh_summary()
+
+    def _collect_steps(self) -> list[dict]:
+        steps: list[dict] = []
+        for row in range(self.table.rowCount()):
+            combo = self.table.cellWidget(row, 0)
+            speed = self.table.cellWidget(row, 1)
+            silence = self.table.cellWidget(row, 2)
+            if combo is None or speed is None or silence is None:
+                continue
+            step_type = str(combo.currentData())
+            if step_type == SEQUENCE_SILENCE:
+                steps.append({
+                    "type": SEQUENCE_SILENCE,
+                    "duration_ms": int(silence.value()),
+                })
+            else:
+                steps.append({
+                    "type": step_type,
+                    "speed": float(speed.value()),
+                })
+        return normalize_sequence_steps(steps) if steps else []
+
+    def _refresh_summary(self, *_args):
+        steps = self._collect_steps()
+        self.summary_label.setText(
+            sequence_preview(steps) if steps else "Sequence is empty."
+        )
+
+    def _selected_row(self) -> int:
+        row = self.table.currentRow()
+        if row < 0 and self.table.rowCount() > 0:
+            return 0
+        return row
+
+    def _add_step(self):
+        steps = self._collect_steps()
+        steps.append({"type": SEQUENCE_ORIGINAL, "speed": 1.0})
+        self._populate(steps)
+        self.table.selectRow(self.table.rowCount() - 1)
+
+    def _remove_selected(self):
+        row = self._selected_row()
+        if row < 0:
+            return
+        steps = self._collect_steps()
+        if row < len(steps):
+            steps.pop(row)
+        self._populate(steps)
+
+    def _move_selected(self, offset: int):
+        row = self._selected_row()
+        if row < 0:
+            return
+        target = row + offset
+        steps = self._collect_steps()
+        if target < 0 or target >= len(steps):
+            return
+        steps[row], steps[target] = steps[target], steps[row]
+        self._populate(steps)
+        self.table.selectRow(target)
+
+    def _load_preset(self):
+        labels = [label for label, _steps in BUILTIN_SEQUENCES]
+        label, ok = QInputDialog.getItem(
+            self, "Load Preset", "Line sequence preset:", labels, 0, False
+        )
+        if not ok:
+            return
+        for preset_label, preset_steps in BUILTIN_SEQUENCES:
+            if preset_label == label:
+                self._saved_name = ""
+                self._update_name_label()
+                self._populate(normalize_sequence_steps(preset_steps))
+                break
+
+    def _save_as(self):
+        steps = self._collect_steps()
+        if not steps:
+            QMessageBox.warning(self, "Empty Sequence", "Add at least one step.")
+            return
+        default_name = self._saved_name
+        name, ok = QInputDialog.getText(
+            self, "Save Line Sequence", "Sequence name:", text=default_name
+        )
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            QMessageBox.warning(self, "Invalid Name", "Enter a sequence name.")
+            return
+
+        sequences = load_custom_sequences()
+        if name in sequences and name != self._saved_name:
+            confirm = QMessageBox.question(
+                self,
+                "Overwrite Sequence",
+                f"A sequence named '{name}' already exists. Overwrite it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
+
+        sequences[name] = steps
+        save_custom_sequences(sequences)
+        self._saved_name = name
+        self._update_name_label()
+
+    def _delete_saved(self):
+        if not self._saved_name:
+            return
+        confirm = QMessageBox.question(
+            self,
+            "Delete Sequence",
+            f"Delete saved sequence '{self._saved_name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        sequences = load_custom_sequences()
+        sequences.pop(self._saved_name, None)
+        save_custom_sequences(sequences)
+        self._saved_name = ""
+        self._update_name_label()
+
+    def get_sequence(self) -> list[dict]:
+        return self._collect_steps()
+
+    def get_saved_name(self) -> str:
+        return self._saved_name
+
+    def accept(self):
+        steps = self._collect_steps()
+        if not steps:
+            QMessageBox.warning(
+                self, "Empty Sequence", "Add at least one sequence step."
+            )
+            return
+        if self._saved_name:
+            sequences = load_custom_sequences()
+            sequences[self._saved_name] = steps
+            save_custom_sequences(sequences)
+        super().accept()
+
+
 # --- Export Media Clips Options Dialog ---
 
 class ExportMediaClipsDialog(QDialog):
-    SEQUENCES = [
-        ("Original Only", ["orig"]),
-        ("Original → Pause → Translation (TTS)", ["orig", "pause", "trans"]),
-        ("Original → Pause → Translation (TTS) → Pause → Original", ["orig", "pause", "trans", "pause", "orig"]),
-        ("Translation (TTS) Only", ["trans"]),
-    ]
     FORMATS = [
         ("WAV (PCM 16-bit, lossless)", "wav"),
         ("MP3 (192 kbps)", "mp3"),
@@ -2546,9 +3205,6 @@ class ExportMediaClipsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        form = QFormLayout()
-        form.setSpacing(8)
-
         self.chk_concatenate = QCheckBox("Concatenate final clips into a single file")
         self.chk_concatenate.setChecked(False)
         self.chk_concatenate.setToolTip(
@@ -2557,9 +3213,7 @@ class ExportMediaClipsDialog(QDialog):
         )
 
         self.combo_sequence = QComboBox()
-        for label, tokens in self.SEQUENCES:
-            self.combo_sequence.addItem(label, tokens)
-        self.combo_sequence.setCurrentIndex(0)
+        self._reload_sequence_combo()
 
         self.combo_voice = QComboBox()
         self._populate_voice_combo()
@@ -2569,12 +3223,6 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_leading_silence.setSingleStep(100)
         self.spin_leading_silence.setValue(1000)
         self.spin_leading_silence.setSuffix(" ms")
-
-        self.spin_seg_pause = QSpinBox()
-        self.spin_seg_pause.setRange(0, 30000)
-        self.spin_seg_pause.setSingleStep(100)
-        self.spin_seg_pause.setValue(1000)
-        self.spin_seg_pause.setSuffix(" ms")
 
         self.spin_line_pause = QSpinBox()
         self.spin_line_pause.setRange(0, 30000)
@@ -2644,13 +3292,22 @@ class ExportMediaClipsDialog(QDialog):
         output_form.addRow("Between-Line Pause:", self.spin_line_pause)
         left_column.addWidget(output_group)
 
+        sequence_row = QWidget()
+        sequence_row_layout = QHBoxLayout(sequence_row)
+        sequence_row_layout.setContentsMargins(0, 0, 0, 0)
+        sequence_row_layout.addWidget(self.combo_sequence, 1)
+        self.btn_edit_sequence = QPushButton("Edit...")
+        self.btn_edit_sequence.setToolTip(
+            "Create, reorder, and save custom line sequences."
+        )
+        sequence_row_layout.addWidget(self.btn_edit_sequence)
+
         sequence_group = QGroupBox("Line Sequence")
         sequence_form = QFormLayout(sequence_group)
         sequence_form.setSpacing(8)
-        sequence_form.addRow("Line Sequence:", self.combo_sequence)
+        sequence_form.addRow("Line Sequence:", sequence_row)
         sequence_form.addRow("TTS Voice:", voice_row)
         sequence_form.addRow("", self.lbl_voice_status)
-        sequence_form.addRow("Between-Segment Pause:", self.spin_seg_pause)
         left_column.addWidget(sequence_group)
 
         timing_group = QGroupBox("Timing and Padding")
@@ -2690,16 +3347,127 @@ class ExportMediaClipsDialog(QDialog):
 
         self.chk_concatenate.toggled.connect(self._update_state)
         self.combo_sequence.currentIndexChanged.connect(self._update_state)
+        self.btn_edit_sequence.clicked.connect(self._edit_sequence)
         self.combo_format.currentIndexChanged.connect(self._update_state)
         self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
         self.chk_burn_subtitles.toggled.connect(self._update_state)
         self.chk_use_ass.toggled.connect(self._update_state)
         self.spin_leading_silence.valueChanged.connect(self._update_state)
-        self.spin_seg_pause.valueChanged.connect(self._update_state)
         self.spin_line_pause.valueChanged.connect(self._update_state)
 
         self._update_state()
         self._update_voice_status()
+
+    @staticmethod
+    def _sequence_items() -> list[dict]:
+        items = [
+            {
+                "label": label,
+                "steps": normalize_sequence_steps(steps),
+                "custom": False,
+                "name": "",
+            }
+            for label, steps in BUILTIN_SEQUENCES
+        ]
+        for name, steps in load_custom_sequences().items():
+            items.append({
+                "label": f"{name} (custom)",
+                "steps": normalize_sequence_steps(steps),
+                "custom": True,
+                "name": name,
+            })
+        return items
+
+    @staticmethod
+    def _sequence_selection_key(data) -> tuple[str, str] | None:
+        if not isinstance(data, dict):
+            return None
+        if not data.get("custom"):
+            return ("builtin", str(data.get("label") or ""))
+        name = str(data.get("name") or "")
+        if name:
+            return ("custom", name)
+        return ("transient", "")
+
+    def _reload_sequence_combo(
+        self,
+        select_name: str = "",
+        transient_steps: list[dict] | None = None,
+        select_key: tuple[str, str] | None = None
+    ):
+        current = self.combo_sequence.currentData()
+        if select_key is None and not select_name and transient_steps is None:
+            select_key = self._sequence_selection_key(current)
+
+        self.combo_sequence.blockSignals(True)
+        self.combo_sequence.clear()
+        for item in self._sequence_items():
+            self.combo_sequence.addItem(item["label"], item)
+
+        target_index = 0
+        if transient_steps is not None:
+            transient = {
+                "label": "Custom Sequence (unsaved)",
+                "steps": normalize_sequence_steps(transient_steps),
+                "custom": True,
+                "name": "",
+            }
+            self.combo_sequence.addItem(transient["label"], transient)
+            target_index = self.combo_sequence.count() - 1
+        else:
+            wanted_key = ("custom", select_name) if select_name else select_key
+            if wanted_key:
+                for index in range(self.combo_sequence.count()):
+                    data = self.combo_sequence.itemData(index)
+                    if self._sequence_selection_key(data) == wanted_key:
+                        target_index = index
+                        break
+
+        self.combo_sequence.setCurrentIndex(target_index)
+        self.combo_sequence.blockSignals(False)
+
+    def _current_sequence(self) -> list[dict]:
+        data = self.combo_sequence.currentData()
+        if isinstance(data, dict):
+            return normalize_sequence_steps(data.get("steps", []))
+        return normalize_sequence_steps(data or [])
+
+    def _edit_sequence(self):
+        data = self.combo_sequence.currentData()
+        if isinstance(data, dict):
+            steps = normalize_sequence_steps(data.get("steps", []))
+            saved_name = str(data.get("name") or "") if data.get("custom") else ""
+        else:
+            steps = normalize_sequence_steps(data or [])
+            saved_name = ""
+
+        previous_key = self._sequence_selection_key(data)
+        previous_transient = (
+            steps if previous_key == ("transient", "") else None
+        )
+
+        dlg = LineSequenceDialog(steps, saved_name, self)
+        result = dlg.exec()
+
+        if result == QDialog.DialogCode.Accepted:
+            saved_name = dlg.get_saved_name()
+            if saved_name:
+                self._reload_sequence_combo(select_name=saved_name)
+            else:
+                self._reload_sequence_combo(
+                    transient_steps=dlg.get_sequence()
+                )
+        else:
+            # Save As and Delete Saved persist immediately. Refresh here so
+            # those changes show up even when the editor is canceled, while
+            # restoring the selection that was active before opening it.
+            if previous_transient is not None:
+                self._reload_sequence_combo(
+                    transient_steps=previous_transient
+                )
+            else:
+                self._reload_sequence_combo(select_key=previous_key)
+        self._update_state()
 
     def _populate_voice_combo(self):
         previous = self.combo_voice.currentData()
@@ -2774,17 +3542,15 @@ class ExportMediaClipsDialog(QDialog):
 
     def _update_state(self, *_args):
         mode = "concat" if self.chk_concatenate.isChecked() else "separate"
-        tokens: list[str] = self.combo_sequence.currentData()
+        steps = self._current_sequence()
         ext = str(self.combo_format.currentData())
 
         is_concat = mode == "concat"
         is_video = ext in VIDEO_EXPORT_FORMATS
-        uses_tts = "trans" in tokens
-        uses_orig = "orig" in tokens
-        uses_seg_pause = "pause" in tokens
+        uses_tts = sequence_has_type(steps, SEQUENCE_TRANSLATION)
+        uses_orig = sequence_has_type(steps, SEQUENCE_ORIGINAL)
 
         self.combo_voice.setEnabled(uses_tts)
-        self.spin_seg_pause.setEnabled(uses_seg_pause)
         self.spin_line_pause.setEnabled(is_concat)
         self.spin_padding.setEnabled(uses_orig)
         self.video_group.setEnabled(is_video)
@@ -2794,12 +3560,7 @@ class ExportMediaClipsDialog(QDialog):
         )
 
         ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
-        pattern_preview = " → ".join(
-            f"{self.spin_seg_pause.value()}ms Pause" if t == "pause"
-            else "Original" if t == "orig"
-            else "Translation TTS"
-            for t in tokens
-        )
+        pattern_preview = sequence_preview(steps)
         lead_ms = self.spin_leading_silence.value()
         lead_note = f"{lead_ms}ms leading silence + " if lead_ms > 0 else ""
         if is_video and self.chk_burn_subtitles.isChecked():
@@ -2829,11 +3590,10 @@ class ExportMediaClipsDialog(QDialog):
     def get_options(self) -> dict:
         return {
             "mode": "concat" if self.chk_concatenate.isChecked() else "separate",
-            "sequence": list(self.combo_sequence.currentData()),
+            "sequence": self._current_sequence(),
             "ext": str(self.combo_format.currentData()),
             "leading_silence_ms": self.spin_leading_silence.value(),
             "padding_ms": self.spin_padding.value(),
-            "seg_pause_ms": self.spin_seg_pause.value(),
             "line_pause_ms": self.spin_line_pause.value(),
             "tts_locale": self._translation_locale,
             "tts_voice": str(self.combo_voice.currentData() or ""),
@@ -9092,8 +9852,8 @@ class SubtitleEditor(QMainWindow):
             return
 
         options = dlg.get_options()
-        needs_orig = "orig" in options["sequence"]
-        needs_trans = "trans" in options["sequence"]
+        needs_orig = sequence_has_type(options["sequence"], SEQUENCE_ORIGINAL)
+        needs_trans = sequence_has_type(options["sequence"], SEQUENCE_TRANSLATION)
 
         if needs_orig and (not self.media_path or not os.path.isfile(self.media_path)):
             QMessageBox.warning(
