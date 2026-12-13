@@ -1763,6 +1763,19 @@ def compute_media_gaps(
     return gap_before, gap_after_last
 
 
+def _media_export_temp_parent() -> str:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = xdg_cache if xdg_cache else os.path.expanduser("~/.cache")
+    parent = os.path.join(base, "subtitle-editor", "tmp")
+    try:
+        os.makedirs(parent, exist_ok=True)
+        if not os.access(parent, os.W_OK):
+            raise OSError("Export temp directory is not writable.")
+        return parent
+    except OSError:
+        return tempfile.gettempdir()
+
+
 # --- Background Media Export Worker (QThread) ---
 
 class MediaExportWorker(QThread):
@@ -1859,7 +1872,10 @@ class MediaExportWorker(QThread):
         if mode == "concat":
             total_steps += 1
         step = 0
-        tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
+        tmp_dir = tempfile.mkdtemp(
+            prefix="sub_editor_export_",
+            dir=_media_export_temp_parent()
+        )
 
         try:
             artwork_path = ""
@@ -2205,33 +2221,75 @@ class MediaExportWorker(QThread):
                         )
                         return
 
+                    if len(segments) != len(segment_durations):
+                        raise RuntimeError(
+                            "Media segment duration count does not match "
+                            "segment count."
+                        )
+                    if len(audio_segments) != len(segment_durations):
+                        raise RuntimeError(
+                            "Audio segment count does not match video "
+                            "segment count."
+                        )
+                    total_duration = sum(segment_durations)
+
+                    self.progress_updated.emit(
+                        max(0, total_steps - 1), total_steps,
+                        "Writing final media file..."
+                    )
+                    video_list_path = os.path.join(
+                        tmp_dir, "concat_video.txt"
+                    )
+                    audio_list_path = os.path.join(
+                        tmp_dir, "concat_audio.txt"
+                    )
+                    self._write_concat_media_list(
+                        segments, segment_durations, video_list_path
+                    )
+                    self._write_concat_audio_list(
+                        audio_segments, audio_list_path
+                    )
+
+                    try:
+                        self._mux_concat_media(
+                            video_list_path,
+                            audio_list_path,
+                            self.target_path,
+                            ext,
+                            total_duration
+                        )
+                    except subprocess.CalledProcessError:
+                        self.progress_updated.emit(
+                            max(0, total_steps - 1), total_steps,
+                            "Final mux failed; assembling in two passes..."
+                        )
+                        concat_video_path = os.path.join(
+                            tmp_dir, f"concat_video.{ext}"
+                        )
+                        self._concat_media_segments(
+                            segments, segment_durations, ext,
+                            concat_video_path, tmp_dir
+                        )
+                        full_audio_path = os.path.join(
+                            tmp_dir, "concat_audio.wav"
+                        )
+                        self._concat_wav_segments(
+                            audio_segments,
+                            ["-c:a", "pcm_s16le"],
+                            full_audio_path,
+                            tmp_dir
+                        )
+                        total_duration = self._wav_duration(full_audio_path)
+                        self._mux_video_with_audio(
+                            concat_video_path,
+                            full_audio_path,
+                            self.target_path,
+                            ext,
+                            total_duration
+                        )
                     self.progress_updated.emit(
                         total_steps, total_steps,
-                        "Concatenating all lines with FFmpeg..."
-                    )
-                    concat_video_path = os.path.join(
-                        tmp_dir, f"concat_video.{ext}"
-                    )
-                    self._concat_media_segments(
-                        segments, segment_durations, ext, concat_video_path,
-                        tmp_dir
-                    )
-                    full_audio_path = os.path.join(
-                        tmp_dir, "concat_audio.wav"
-                    )
-                    self._concat_wav_segments(
-                        audio_segments,
-                        ["-c:a", "pcm_s16le"],
-                        full_audio_path,
-                        tmp_dir
-                    )
-                    total_duration = self._wav_duration(full_audio_path)
-                    self._mux_video_with_audio(
-                        concat_video_path,
-                        full_audio_path,
-                        self.target_path,
-                        ext,
-                        total_duration
+                        "Final media file ready."
                     )
                 else:
                     segments = []
@@ -2931,6 +2989,60 @@ class MediaExportWorker(QThread):
             stderr=subprocess.PIPE,
         )
 
+    @staticmethod
+    def _write_concat_media_list(
+        segment_paths: list[str],
+        segment_durations: list[float],
+        list_path: str
+    ):
+        if len(segment_paths) != len(segment_durations):
+            raise RuntimeError(
+                "Media segment duration count does not match segment count."
+            )
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for segment, duration in zip(segment_paths, segment_durations):
+                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
+                handle.write(f"file '{safe_path}'\n")
+                # Anchor each segment to the exact audio duration so
+                # per-segment video frame rounding cannot accumulate.
+                handle.write(f"duration {max(0.0, duration):.6f}\n")
+
+    @staticmethod
+    def _write_concat_audio_list(segment_paths: list[str], list_path: str):
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for segment in segment_paths:
+                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
+                handle.write(f"file '{safe_path}'\n")
+
+    def _mux_concat_media(
+        self,
+        video_list_path: str,
+        audio_list_path: str,
+        out_file: str,
+        ext: str,
+        duration: float
+    ):
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "concat", "-safe", "0",
+            "-i", video_list_path,
+            "-f", "concat", "-safe", "0",
+            "-i", audio_list_path,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            *self._audio_codec_args(ext),
+            "-t", f"{duration:.6f}",
+            *self._container_mux_args(ext),
+            out_file,
+        ]
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
     def _concat_media_segments(
         self,
         segment_paths: list[str],
@@ -2939,18 +3051,10 @@ class MediaExportWorker(QThread):
         out_file: str,
         tmp_dir: str
     ):
-        if len(segment_paths) != len(segment_durations):
-            raise RuntimeError(
-                "Media segment duration count does not match segment count."
-            )
         list_path = os.path.join(tmp_dir, "concat_media.txt")
-        with open(list_path, "w", encoding="utf-8") as handle:
-            for segment, duration in zip(segment_paths, segment_durations):
-                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
-                handle.write(f"file '{safe_path}'\n")
-                # Anchor each segment to the exact audio duration so
-                # per-segment video frame rounding cannot accumulate.
-                handle.write(f"duration {max(0.0, duration):.6f}\n")
+        self._write_concat_media_list(
+            segment_paths, segment_durations, list_path
+        )
 
         copy_cmd = [
             "ffmpeg", "-y", "-v", "error",
@@ -3233,10 +3337,9 @@ class MediaExportWorker(QThread):
         tmp_dir: str
     ):
         list_path = os.path.join(tmp_dir, "concat.txt")
-        with open(list_path, "w", encoding="utf-8") as handle:
-            for segment in segment_paths:
-                safe_path = segment.replace("\\", "/").replace("'", "'\\''")
-                handle.write(f"file '{safe_path}'\n")
+        MediaExportWorker._write_concat_audio_list(
+            segment_paths, list_path
+        )
 
         cmd = [
             "ffmpeg", "-y", "-v", "error",
