@@ -2024,6 +2024,7 @@ class MediaExportWorker(QThread):
             else:
                 if is_video:
                     segments: list[str] = []
+                    segment_durations: list[float] = []
                     audio_segments: list[str] = []
 
                     if leading_silence_sec > 0:
@@ -2043,6 +2044,9 @@ class MediaExportWorker(QThread):
                             lead_audio_path, leading_silence_sec
                         )
                         audio_segments.append(lead_audio_path)
+                        segment_durations.append(
+                            self._wav_duration(lead_audio_path)
+                        )
 
                     gap_media_path = source_audio_path
                     gap_tag = 0
@@ -2098,6 +2102,9 @@ class MediaExportWorker(QThread):
                                 "rendered."
                             )
                         segments.append(gap_path)
+                        segment_durations.append(
+                            self._wav_duration(gap_audio_path)
+                        )
 
                     if include_media_between and 0 in gap_before:
                         append_gap_video(gap_before[0])
@@ -2155,6 +2162,7 @@ class MediaExportWorker(QThread):
                                 f"{format_srt_time(item['end'])}): {exc}"
                             ) from exc
                         segments.append(segment_path)
+                        segment_durations.append(self._wav_duration(audio_path))
 
                         if include_media_between:
                             if row_idx in gap_before:
@@ -2176,6 +2184,9 @@ class MediaExportWorker(QThread):
                                 pause_audio_path, line_pause_sec
                             )
                             audio_segments.append(pause_audio_path)
+                            segment_durations.append(
+                                self._wav_duration(pause_audio_path)
+                            )
 
                     if include_media_between and gap_after_last is not None:
                         append_gap_video(gap_after_last)
@@ -2202,7 +2213,8 @@ class MediaExportWorker(QThread):
                         tmp_dir, f"concat_video.{ext}"
                     )
                     self._concat_media_segments(
-                        segments, ext, concat_video_path, tmp_dir
+                        segments, segment_durations, ext, concat_video_path,
+                        tmp_dir
                     )
                     full_audio_path = os.path.join(
                         tmp_dir, "concat_audio.wav"
@@ -2922,15 +2934,23 @@ class MediaExportWorker(QThread):
     def _concat_media_segments(
         self,
         segment_paths: list[str],
+        segment_durations: list[float],
         ext: str,
         out_file: str,
         tmp_dir: str
     ):
+        if len(segment_paths) != len(segment_durations):
+            raise RuntimeError(
+                "Media segment duration count does not match segment count."
+            )
         list_path = os.path.join(tmp_dir, "concat_media.txt")
         with open(list_path, "w", encoding="utf-8") as handle:
-            for segment in segment_paths:
+            for segment, duration in zip(segment_paths, segment_durations):
                 safe_path = segment.replace("\\", "/").replace("'", "'\\''")
                 handle.write(f"file '{safe_path}'\n")
+                # Anchor each segment to the exact audio duration so
+                # per-segment video frame rounding cannot accumulate.
+                handle.write(f"duration {max(0.0, duration):.6f}\n")
 
         copy_cmd = [
             "ffmpeg", "-y", "-v", "error",
