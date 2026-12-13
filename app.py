@@ -1905,6 +1905,7 @@ class MediaExportWorker(QThread):
             else:
                 if is_video:
                     segments: list[str] = []
+                    audio_segments: list[str] = []
 
                     if leading_silence_sec > 0:
                         lead_path = os.path.join(
@@ -1915,6 +1916,14 @@ class MediaExportWorker(QThread):
                             video_info, ext, tmp_dir, artwork_path
                         )
                         segments.append(lead_path)
+
+                        lead_audio_path = os.path.join(
+                            tmp_dir, "leading_silence.wav"
+                        )
+                        self._write_silence_wav(
+                            lead_audio_path, leading_silence_sec
+                        )
+                        audio_segments.append(lead_audio_path)
 
                     gap_media_path = source_audio_path
                     gap_tag = 0
@@ -1930,6 +1939,18 @@ class MediaExportWorker(QThread):
                             step, total_steps,
                             f"Rendering media gap audio {gap_tag}/{gap_count}..."
                         )
+                        gap_audio_path = os.path.join(
+                            tmp_dir, f"gap_audio_{gap_tag:05d}.wav"
+                        )
+                        self._render_gap_audio(
+                            gap_start, gap_end, gap_audio_path, gap_media_path
+                        )
+                        if not os.path.isfile(gap_audio_path):
+                            self._write_silence_wav(
+                                gap_audio_path, gap_end - gap_start
+                            )
+                        audio_segments.append(gap_audio_path)
+
                         step += 1
                         self.progress_updated.emit(
                             step, total_steps,
@@ -1939,9 +1960,8 @@ class MediaExportWorker(QThread):
                             tmp_dir, f"gap_{gap_tag:05d}.{ext}"
                         )
                         self._render_gap_video(
-                            gap_start, gap_end, gap_path, ext,
-                            video_info, artwork_path, tmp_dir, gap_tag,
-                            gap_media_path
+                            gap_start, gap_end, gap_audio_path, gap_path, ext,
+                            video_info, artwork_path, tmp_dir, gap_tag
                         )
                         segments.append(gap_path)
 
@@ -1978,6 +1998,7 @@ class MediaExportWorker(QThread):
                         )
                         if not step_durations:
                             continue
+                        audio_segments.append(audio_path)
                         step += 1
                         self.progress_updated.emit(
                             step, total_steps,
@@ -2006,6 +2027,14 @@ class MediaExportWorker(QThread):
                             )
                             segments.append(pause_path)
 
+                            pause_audio_path = os.path.join(
+                                tmp_dir, f"line_{row_idx:05d}_pause.wav"
+                            )
+                            self._write_silence_wav(
+                                pause_audio_path, line_pause_sec
+                            )
+                            audio_segments.append(pause_audio_path)
+
                     if include_media_between and gap_after_last is not None:
                         append_gap_video(gap_after_last)
 
@@ -2017,13 +2046,38 @@ class MediaExportWorker(QThread):
                             "No media segments were generated for concatenation."
                         )
                         return
+                    if not audio_segments:
+                        self.export_failed.emit(
+                            "No audio segments were generated for concatenation."
+                        )
+                        return
 
                     self.progress_updated.emit(
                         total_steps, total_steps,
                         "Concatenating all lines with FFmpeg..."
                     )
+                    concat_video_path = os.path.join(
+                        tmp_dir, f"concat_video.{ext}"
+                    )
                     self._concat_media_segments(
-                        segments, ext, self.target_path, tmp_dir
+                        segments, ext, concat_video_path, tmp_dir
+                    )
+                    full_audio_path = os.path.join(
+                        tmp_dir, "concat_audio.wav"
+                    )
+                    self._concat_wav_segments(
+                        audio_segments,
+                        ["-c:a", "pcm_s16le"],
+                        full_audio_path,
+                        tmp_dir
+                    )
+                    total_duration = self._wav_duration(full_audio_path)
+                    self._mux_video_with_audio(
+                        concat_video_path,
+                        full_audio_path,
+                        self.target_path,
+                        ext,
+                        total_duration
                     )
                 else:
                     segments = []
@@ -2256,6 +2310,45 @@ class MediaExportWorker(QThread):
         if ext == "mp4":
             args.extend(["-movflags", "+faststart"])
         return args
+
+    @staticmethod
+    def _audio_codec_args(ext: str) -> list[str]:
+        if ext == "webm":
+            return ["-c:a", "libopus", "-b:a", "160k"]
+        return ["-c:a", "aac", "-b:a", "192k"]
+
+    @staticmethod
+    def _container_mux_args(ext: str) -> list[str]:
+        if ext == "mp4":
+            return ["-movflags", "+faststart"]
+        return []
+
+    def _mux_video_with_audio(
+        self,
+        video_path: str,
+        audio_path: str,
+        out_file: str,
+        ext: str,
+        duration: float
+    ):
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", video_path,
+            "-i", audio_path,
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            *self._audio_codec_args(ext),
+            "-t", f"{duration:.6f}",
+            *self._container_mux_args(ext),
+            out_file,
+        ]
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
     @staticmethod
     def _ass_timestamp(seconds: float) -> str:
@@ -2903,19 +2996,16 @@ class MediaExportWorker(QThread):
         self,
         start: float,
         end: float,
+        audio_path: str,
         out_file: str,
         ext: str,
         video_info: dict | None,
         artwork_path: str,
         tmp_dir: str,
-        tag: int,
-        media_path: str
+        tag: int
     ) -> bool:
         duration = max(0.0, end - start)
-        if duration <= 0.001:
-            return False
-        audio_path = os.path.join(tmp_dir, f"gap_audio_{tag:05d}.wav")
-        if not self._render_gap_audio(start, end, audio_path, media_path):
+        if duration <= 0.001 or not os.path.isfile(audio_path):
             return False
         self._render_video_line(
             self._gap_item(start, end),
