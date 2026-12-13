@@ -1667,6 +1667,17 @@ class MediaExportWorker(QThread):
         needs_orig = sequence_has_type(sequence, SEQUENCE_ORIGINAL)
         needs_trans = sequence_has_type(sequence, SEQUENCE_TRANSLATION)
         is_video = ext in VIDEO_EXPORT_FORMATS
+        include_media_between = (
+            mode == "concat"
+            and bool(self.options.get("include_media_between", False))
+        )
+        exclude_intro_outro = (
+            include_media_between
+            and bool(self.options.get("exclude_intro_outro", False))
+        )
+        if include_media_between:
+            line_pause_sec = 0.0
+        needs_source_media = needs_orig or include_media_between
 
         codec_args = {
             "wav": ["-c:a", "pcm_s16le"],
@@ -1705,11 +1716,31 @@ class MediaExportWorker(QThread):
             self.export_failed.emit("No valid subtitle lines or translations found to export.")
             return
 
+        gap_before: dict[int, tuple[float, float]] = {}
+        gap_after_last: tuple[float, float] | None = None
+        if include_media_between:
+            if not exclude_intro_outro and items[0]["start"] > 0.001:
+                gap_before[0] = (0.0, items[0]["start"])
+            for idx in range(len(items) - 1):
+                gap_start = items[idx]["end"]
+                gap_end = items[idx + 1]["start"]
+                if gap_end > gap_start + 0.001:
+                    gap_before[idx + 1] = (gap_start, gap_end)
+            if (
+                not exclude_intro_outro
+                and self.duration_sec > items[-1]["end"] + 0.001
+            ):
+                gap_after_last = (items[-1]["end"], self.duration_sec)
+
+        gap_count = len(gap_before) + (1 if gap_after_last else 0)
+
         total_steps = len(items) * (2 if needs_trans else 1)
-        if needs_orig:
+        if needs_source_media:
             total_steps += 1
         if is_video:
             total_steps += len(items)
+        if include_media_between:
+            total_steps += gap_count * (2 if is_video else 1)
         if mode == "concat":
             total_steps += 1
         step = 0
@@ -1728,12 +1759,14 @@ class MediaExportWorker(QThread):
                         video_info = None
 
             source_audio_path = ""
-            if needs_orig:
+            if needs_source_media:
                 step += 1
                 self.progress_updated.emit(
                     step, total_steps, "Extracting source audio..."
                 )
-                source_audio_path = self._extract_source_audio(tmp_dir)
+                source_audio_path = self._extract_source_audio(
+                    tmp_dir, required=needs_orig
+                )
                 if self._cancelled:
                     self.export_cancelled.emit()
                     return
@@ -1883,6 +1916,38 @@ class MediaExportWorker(QThread):
                         )
                         segments.append(lead_path)
 
+                    gap_media_path = source_audio_path
+                    gap_tag = 0
+
+                    def append_gap_video(gap_range):
+                        nonlocal step, gap_tag
+                        if gap_range is None:
+                            return
+                        gap_start, gap_end = gap_range
+                        gap_tag += 1
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering media gap audio {gap_tag}/{gap_count}..."
+                        )
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering media gap video {gap_tag}/{gap_count}..."
+                        )
+                        gap_path = os.path.join(
+                            tmp_dir, f"gap_{gap_tag:05d}.{ext}"
+                        )
+                        self._render_gap_video(
+                            gap_start, gap_end, gap_path, ext,
+                            video_info, artwork_path, tmp_dir, gap_tag,
+                            gap_media_path
+                        )
+                        segments.append(gap_path)
+
+                    if include_media_between and 0 in gap_before:
+                        append_gap_video(gap_before[0])
+
                     for row_idx, item in enumerate(items, start=1):
                         if self._cancelled:
                             self.export_cancelled.emit()
@@ -1928,7 +1993,10 @@ class MediaExportWorker(QThread):
                         )
                         segments.append(segment_path)
 
-                        if row_idx < len(items) and line_pause_sec > 0:
+                        if include_media_between:
+                            if row_idx in gap_before:
+                                append_gap_video(gap_before[row_idx])
+                        elif row_idx < len(items) and line_pause_sec > 0:
                             pause_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.{ext}"
                             )
@@ -1937,6 +2005,9 @@ class MediaExportWorker(QThread):
                                 video_info, ext, tmp_dir, artwork_path
                             )
                             segments.append(pause_path)
+
+                    if include_media_between and gap_after_last is not None:
+                        append_gap_video(gap_after_last)
 
                     if self._cancelled:
                         self.export_cancelled.emit()
@@ -1962,6 +2033,31 @@ class MediaExportWorker(QThread):
                         self._write_silence_wav(lead_path, leading_silence_sec)
                         segments.append(lead_path)
 
+                    gap_media_path = source_audio_path
+                    gap_tag = 0
+
+                    def append_gap_audio(gap_range):
+                        nonlocal step, gap_tag
+                        if gap_range is None:
+                            return
+                        gap_start, gap_end = gap_range
+                        gap_tag += 1
+                        step += 1
+                        self.progress_updated.emit(
+                            step, total_steps,
+                            f"Rendering media gap {gap_tag}/{gap_count}..."
+                        )
+                        gap_path = os.path.join(
+                            tmp_dir, f"gap_{gap_tag:05d}.wav"
+                        )
+                        self._render_gap_audio(
+                            gap_start, gap_end, gap_path, gap_media_path
+                        )
+                        segments.append(gap_path)
+
+                    if include_media_between and 0 in gap_before:
+                        append_gap_audio(gap_before[0])
+
                     for row_idx, item in enumerate(items, start=1):
                         if self._cancelled:
                             self.export_cancelled.emit()
@@ -1986,12 +2082,18 @@ class MediaExportWorker(QThread):
                             continue
                         segments.append(segment_path)
 
-                        if row_idx < len(items) and line_pause_sec > 0:
+                        if include_media_between:
+                            if row_idx in gap_before:
+                                append_gap_audio(gap_before[row_idx])
+                        elif row_idx < len(items) and line_pause_sec > 0:
                             pause_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.wav"
                             )
                             self._write_silence_wav(pause_path, line_pause_sec)
                             segments.append(pause_path)
+
+                    if include_media_between and gap_after_last is not None:
+                        append_gap_audio(gap_after_last)
 
                     if self._cancelled:
                         self.export_cancelled.emit()
@@ -2695,7 +2797,11 @@ class MediaExportWorker(QThread):
             stderr=subprocess.PIPE,
         )
 
-    def _extract_source_audio(self, tmp_dir: str) -> str:
+    def _extract_source_audio(
+        self,
+        tmp_dir: str,
+        required: bool = True
+    ) -> str:
         out_path = os.path.join(tmp_dir, "source_audio.wav")
         cmd = [
             "ffmpeg", "-y", "-v", "error",
@@ -2738,6 +2844,8 @@ class MediaExportWorker(QThread):
                     "utf-8", errors="ignore"
                 ).strip()
                 if "matches no streams" in detail or "does not contain any stream" in detail:
+                    if not required:
+                        return ""
                     raise RuntimeError(
                         "This media file does not contain an audio track."
                     )
@@ -2749,11 +2857,80 @@ class MediaExportWorker(QThread):
             stderr_file.close()
 
         if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            if not required:
+                return ""
             raise RuntimeError(
                 "The extracted source audio is empty. "
                 "Does this media file contain an audio track?"
             )
         return out_path
+
+    @staticmethod
+    def _gap_item(start: float, end: float) -> dict:
+        return {
+            "start": float(start),
+            "end": float(end),
+            "has_orig": end > start + 0.005,
+            "text": "",
+            "translation": "",
+            "tts_wav": None,
+        }
+
+    def _render_gap_audio(
+        self,
+        start: float,
+        end: float,
+        out_file: str,
+        media_path: str
+    ) -> bool:
+        duration = max(0.0, end - start)
+        if duration <= 0.001:
+            return False
+        if media_path and os.path.isfile(media_path):
+            self._render_single_line_file(
+                self._gap_item(start, end),
+                [{"type": SEQUENCE_ORIGINAL, "speed": 1.0}],
+                0.0,
+                ["-c:a", "pcm_s16le"],
+                out_file,
+                media_path,
+            )
+        else:
+            self._write_silence_wav(out_file, duration)
+        return os.path.isfile(out_file)
+
+    def _render_gap_video(
+        self,
+        start: float,
+        end: float,
+        out_file: str,
+        ext: str,
+        video_info: dict | None,
+        artwork_path: str,
+        tmp_dir: str,
+        tag: int,
+        media_path: str
+    ) -> bool:
+        duration = max(0.0, end - start)
+        if duration <= 0.001:
+            return False
+        audio_path = os.path.join(tmp_dir, f"gap_audio_{tag:05d}.wav")
+        if not self._render_gap_audio(start, end, audio_path, media_path):
+            return False
+        self._render_video_line(
+            self._gap_item(start, end),
+            [({"type": SEQUENCE_ORIGINAL, "speed": 1.0}, duration)],
+            audio_path,
+            out_file,
+            ext,
+            video_info,
+            artwork_path,
+            False,
+            False,
+            tmp_dir,
+            tag,
+        )
+        return os.path.isfile(out_file)
 
     def _render_single_line_file(
         self,
@@ -3212,6 +3389,20 @@ class ExportMediaClipsDialog(QDialog):
             "Unchecked: export one file per subtitle line."
         )
 
+        self.chk_include_media = QCheckBox("Include media between lines")
+        self.chk_include_media.setChecked(False)
+        self.chk_include_media.setToolTip(
+            "Include the original source media in the gaps between "
+            "rendered subtitle-line clips."
+        )
+
+        self.chk_exclude_intro_outro = QCheckBox("Exclude intro & outro")
+        self.chk_exclude_intro_outro.setChecked(False)
+        self.chk_exclude_intro_outro.setToolTip(
+            "When source media is included, omit the media before the "
+            "first line and after the last line."
+        )
+
         self.combo_sequence = QComboBox()
         self._reload_sequence_combo()
 
@@ -3243,6 +3434,10 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_padding.setSingleStep(25)
         self.spin_padding.setValue(200)
         self.spin_padding.setSuffix(" ms")
+        self.spin_padding.setToolTip(
+            "Expands the source-media interval around each line. When media "
+            "between lines is included, this interval is excluded from the gaps."
+        )
 
         self.chk_burn_subtitles = QCheckBox("Burn subtitles into video")
         self.chk_burn_subtitles.setChecked(True)
@@ -3284,10 +3479,24 @@ class ExportMediaClipsDialog(QDialog):
         right_column = QVBoxLayout()
         right_column.setSpacing(10)
 
+        concat_options = QWidget()
+        concat_options_layout = QVBoxLayout(concat_options)
+        concat_options_layout.setContentsMargins(22, 0, 0, 0)
+        concat_options_layout.setSpacing(4)
+        concat_options_layout.addWidget(self.chk_include_media)
+
+        exclude_options = QWidget()
+        exclude_options_layout = QVBoxLayout(exclude_options)
+        exclude_options_layout.setContentsMargins(22, 0, 0, 0)
+        exclude_options_layout.setSpacing(0)
+        exclude_options_layout.addWidget(self.chk_exclude_intro_outro)
+        concat_options_layout.addWidget(exclude_options)
+
         output_group = QGroupBox("Output")
         output_form = QFormLayout(output_group)
         output_form.setSpacing(8)
         output_form.addRow("", self.chk_concatenate)
+        output_form.addRow("", concat_options)
         output_form.addRow("Media Format:", self.combo_format)
         output_form.addRow("Between-Line Pause:", self.spin_line_pause)
         left_column.addWidget(output_group)
@@ -3346,6 +3555,8 @@ class ExportMediaClipsDialog(QDialog):
         layout.addWidget(self.buttons)
 
         self.chk_concatenate.toggled.connect(self._update_state)
+        self.chk_include_media.toggled.connect(self._update_state)
+        self.chk_exclude_intro_outro.toggled.connect(self._update_state)
         self.combo_sequence.currentIndexChanged.connect(self._update_state)
         self.btn_edit_sequence.clicked.connect(self._edit_sequence)
         self.combo_format.currentIndexChanged.connect(self._update_state)
@@ -3549,10 +3760,16 @@ class ExportMediaClipsDialog(QDialog):
         is_video = ext in VIDEO_EXPORT_FORMATS
         uses_tts = sequence_has_type(steps, SEQUENCE_TRANSLATION)
         uses_orig = sequence_has_type(steps, SEQUENCE_ORIGINAL)
+        include_media = is_concat and self.chk_include_media.isChecked()
+        exclude_intro_outro = (
+            include_media and self.chk_exclude_intro_outro.isChecked()
+        )
 
+        self.chk_include_media.setEnabled(is_concat)
+        self.chk_exclude_intro_outro.setEnabled(include_media)
         self.combo_voice.setEnabled(uses_tts)
-        self.spin_line_pause.setEnabled(is_concat)
-        self.spin_padding.setEnabled(uses_orig)
+        self.spin_line_pause.setEnabled(is_concat and not include_media)
+        self.spin_padding.setEnabled(uses_orig or include_media)
         self.video_group.setEnabled(is_video)
         self.chk_burn_subtitles.setEnabled(is_video)
         self.chk_use_ass.setEnabled(
@@ -3573,11 +3790,25 @@ class ExportMediaClipsDialog(QDialog):
             video_note = ""
 
         if is_concat:
-            lp = self.spin_line_pause.value()
-            lp_note = f" (+ {lp}ms between lines)" if lp > 0 else ""
+            if include_media:
+                if exclude_intro_outro:
+                    media_note = (
+                        " + source media between lines "
+                        "(intro/outro excluded)"
+                    )
+                else:
+                    media_note = (
+                        " + source media between lines "
+                        "(intro/outro included)"
+                    )
+                lp_note = ""
+            else:
+                media_note = ""
+                lp = self.spin_line_pause.value()
+                lp_note = f" (+ {lp}ms between lines)" if lp > 0 else ""
             self.info_label.setText(
-                f"{lead_note}[{pattern_preview}]{lp_note} → single .{ext} file "
-                f"({self._line_count} lines){video_note}."
+                f"{lead_note}[{pattern_preview}]{media_note}{lp_note} → "
+                f"single .{ext} file ({self._line_count} lines){video_note}."
             )
             ok_btn.setText("Choose File and Export")
         else:
@@ -3588,13 +3819,22 @@ class ExportMediaClipsDialog(QDialog):
             ok_btn.setText("Choose Folder and Export")
 
     def get_options(self) -> dict:
+        mode = "concat" if self.chk_concatenate.isChecked() else "separate"
+        include_media = (
+            mode == "concat" and self.chk_include_media.isChecked()
+        )
+        exclude_intro_outro = (
+            include_media and self.chk_exclude_intro_outro.isChecked()
+        )
         return {
-            "mode": "concat" if self.chk_concatenate.isChecked() else "separate",
+            "mode": mode,
             "sequence": self._current_sequence(),
             "ext": str(self.combo_format.currentData()),
             "leading_silence_ms": self.spin_leading_silence.value(),
             "padding_ms": self.spin_padding.value(),
             "line_pause_ms": self.spin_line_pause.value(),
+            "include_media_between": include_media,
+            "exclude_intro_outro": exclude_intro_outro,
             "tts_locale": self._translation_locale,
             "tts_voice": str(self.combo_voice.currentData() or ""),
             "tts_config": tts_settings_snapshot(),
