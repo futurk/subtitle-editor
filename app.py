@@ -62,6 +62,7 @@ AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma", ".o
 ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 VIDEO_EXPORT_FORMATS = {"mp4", "mkv", "webm"}
+MIN_MEDIA_GAP_SEC = 0.02
 DEFAULT_VIDEO_WIDTH = 1280
 DEFAULT_VIDEO_HEIGHT = 720
 DEFAULT_VIDEO_FPS = 30
@@ -1623,6 +1624,145 @@ def save_custom_sequences(sequences: dict[str, list[dict]]):
     settings.sync()
 
 
+def probe_video_info(media_path: str) -> dict | None:
+    if not media_path or not os.path.isfile(media_path):
+        return None
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v",
+        "-show_entries",
+        "stream=index,width,height,avg_frame_rate:"
+        "stream_disposition=attached_pic",
+        "-of", "json",
+        media_path,
+    ]
+    try:
+        output = subprocess.check_output(
+            cmd, text=True, stderr=subprocess.DEVNULL
+        )
+        data = json.loads(output)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not streams:
+        return None
+
+    artwork = None
+    for stream in streams:
+        try:
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        width -= width % 2
+        height -= height % 2
+
+        disposition = stream.get("disposition") or {}
+        attached = bool(disposition.get("attached_pic"))
+        if attached:
+            if artwork is None:
+                artwork = {
+                    "attached_pic": True,
+                    "stream_index": int(stream.get("index") or 0),
+                    "width": width,
+                    "height": height,
+                }
+            continue
+
+        fps = 0.0
+        rate = str(stream.get("avg_frame_rate") or "")
+        if "/" in rate:
+            try:
+                numerator, denominator = rate.split("/", 1)
+                if int(denominator) > 0:
+                    candidate = int(numerator) / int(denominator)
+                    if 1.0 <= candidate <= 120.0:
+                        fps = candidate
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        if fps > 0.0:
+            return {
+                "attached_pic": False,
+                "width": width,
+                "height": height,
+                "fps": fps,
+            }
+
+    return artwork
+
+
+def build_media_export_items(
+    subtitles: list[dict],
+    duration_sec: float,
+    padding_sec: float,
+    needs_orig: bool,
+    needs_trans: bool
+) -> list[dict]:
+    """Builds the per-line items used by media exports."""
+    items: list[dict] = []
+    for source_index, sub in enumerate(subtitles, start=1):
+        start = max(0.0, sub["start"] - padding_sec)
+        end = sub["end"] + padding_sec
+        if duration_sec > 0:
+            end = min(duration_sec, end)
+        tr_text = sub.get("translation", "").strip()
+
+        has_valid_orig = end > start + 0.005
+        has_valid_trans = bool(tr_text)
+
+        if needs_orig and not needs_trans and not has_valid_orig:
+            continue
+        if needs_trans and not needs_orig and not has_valid_trans:
+            continue
+        if not has_valid_orig and not has_valid_trans:
+            continue
+
+        items.append({
+            "source_index": source_index,
+            "start": start,
+            "end": end,
+            "has_orig": has_valid_orig,
+            "text": str(sub.get("text", "")).strip(),
+            "translation": tr_text,
+            "tts_wav": None,
+        })
+    return items
+
+
+def compute_media_gaps(
+    items: list[dict],
+    duration_sec: float,
+    include_media_between: bool,
+    exclude_intro_outro: bool,
+    min_gap_sec: float
+) -> tuple[dict[int, tuple[float, float]], tuple[float, float] | None]:
+    """Returns gaps before line indexes and the outro gap, if any."""
+    gap_before: dict[int, tuple[float, float]] = {}
+    gap_after_last: tuple[float, float] | None = None
+    if not include_media_between or not items:
+        return gap_before, gap_after_last
+
+    if not exclude_intro_outro and items[0]["start"] > min_gap_sec:
+        gap_before[0] = (0.0, items[0]["start"])
+
+    for idx in range(len(items) - 1):
+        gap_start = items[idx]["end"]
+        gap_end = items[idx + 1]["start"]
+        if gap_end > gap_start + min_gap_sec:
+            gap_before[idx + 1] = (gap_start, gap_end)
+
+    if (
+        not exclude_intro_outro
+        and duration_sec > items[-1]["end"] + min_gap_sec
+    ):
+        gap_after_last = (items[-1]["end"], duration_sec)
+
+    return gap_before, gap_after_last
+
+
 # --- Background Media Export Worker (QThread) ---
 
 class MediaExportWorker(QThread):
@@ -1685,52 +1825,27 @@ class MediaExportWorker(QThread):
             "m4a": ["-c:a", "aac", "-b:a", "192k"],
         }.get(ext, ["-c:a", "aac", "-b:a", "192k"])
 
-        items: list[dict] = []
-        for sub in self.subtitles:
-            start = max(0.0, sub["start"] - padding_sec)
-            end = sub["end"] + padding_sec
-            if self.duration_sec > 0:
-                end = min(self.duration_sec, end)
-            tr_text = sub.get("translation", "").strip()
-
-            has_valid_orig = end > start + 0.005
-            has_valid_trans = bool(tr_text)
-
-            if needs_orig and not needs_trans and not has_valid_orig:
-                continue
-            if needs_trans and not needs_orig and not has_valid_trans:
-                continue
-            if not has_valid_orig and not has_valid_trans:
-                continue
-
-            items.append({
-                "start": start,
-                "end": end,
-                "has_orig": has_valid_orig,
-                "text": str(sub.get("text", "")).strip(),
-                "translation": tr_text,
-                "tts_wav": None,
-            })
+        items = build_media_export_items(
+            self.subtitles,
+            self.duration_sec,
+            padding_sec,
+            needs_orig,
+            needs_trans
+        )
 
         if not items:
             self.export_failed.emit("No valid subtitle lines or translations found to export.")
             return
 
-        gap_before: dict[int, tuple[float, float]] = {}
-        gap_after_last: tuple[float, float] | None = None
-        if include_media_between:
-            if not exclude_intro_outro and items[0]["start"] > 0.001:
-                gap_before[0] = (0.0, items[0]["start"])
-            for idx in range(len(items) - 1):
-                gap_start = items[idx]["end"]
-                gap_end = items[idx + 1]["start"]
-                if gap_end > gap_start + 0.001:
-                    gap_before[idx + 1] = (gap_start, gap_end)
-            if (
-                not exclude_intro_outro
-                and self.duration_sec > items[-1]["end"] + 0.001
-            ):
-                gap_after_last = (items[-1]["end"], self.duration_sec)
+        video_info = self._probe_video_info() if is_video else None
+        min_gap_sec = MIN_MEDIA_GAP_SEC if is_video else 0.001
+        gap_before, gap_after_last = compute_media_gaps(
+            items,
+            self.duration_sec,
+            include_media_between,
+            exclude_intro_outro,
+            min_gap_sec
+        )
 
         gap_count = len(gap_before) + (1 if gap_after_last else 0)
 
@@ -1745,18 +1860,15 @@ class MediaExportWorker(QThread):
             total_steps += 1
         step = 0
         tmp_dir = tempfile.mkdtemp(prefix="sub_editor_tts_")
-        video_info = None
 
         try:
             artwork_path = ""
-            if is_video:
-                video_info = self._probe_video_info()
-                if video_info and video_info.get("attached_pic"):
-                    artwork_path = self._extract_cover_art(
-                        tmp_dir, int(video_info.get("stream_index") or 0)
-                    )
-                    if not artwork_path:
-                        video_info = None
+            if is_video and video_info and video_info.get("attached_pic"):
+                artwork_path = self._extract_cover_art(
+                    tmp_dir, int(video_info.get("stream_index") or 0)
+                )
+                if not artwork_path:
+                    video_info = None
 
             source_audio_path = ""
             if needs_source_media:
@@ -1880,12 +1992,19 @@ class MediaExportWorker(QThread):
                             step, total_steps,
                             f"Rendering video for line {idx}/{len(items)}..."
                         )
-                        self._render_video_line(
-                            item, step_durations, audio_path, out_file, ext,
-                            video_info, artwork_path, burn_subtitles,
-                            use_ass_styling, tmp_dir, idx,
-                            leading_silence_sec
-                        )
+                        try:
+                            self._render_video_line(
+                                item, step_durations, audio_path, out_file, ext,
+                                video_info, artwork_path, burn_subtitles,
+                                use_ass_styling, tmp_dir, idx,
+                                leading_silence_sec
+                            )
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Line {item['source_index']} "
+                                f"({format_srt_time(item['start'])} → "
+                                f"{format_srt_time(item['end'])}): {exc}"
+                            ) from exc
                     else:
                         step += 1
                         self.progress_updated.emit(
@@ -1959,10 +2078,25 @@ class MediaExportWorker(QThread):
                         gap_path = os.path.join(
                             tmp_dir, f"gap_{gap_tag:05d}.{ext}"
                         )
-                        self._render_gap_video(
-                            gap_start, gap_end, gap_audio_path, gap_path, ext,
-                            video_info, artwork_path, tmp_dir, gap_tag
-                        )
+                        try:
+                            rendered_gap = self._render_gap_video(
+                                gap_start, gap_end, gap_audio_path, gap_path,
+                                ext, video_info, artwork_path, tmp_dir, gap_tag,
+                                min_gap_sec
+                            )
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Media gap {gap_tag}/{gap_count} "
+                                f"({format_srt_time(gap_start)} → "
+                                f"{format_srt_time(gap_end)}): {exc}"
+                            ) from exc
+                        if not rendered_gap:
+                            raise RuntimeError(
+                                f"Media gap {gap_tag}/{gap_count} "
+                                f"({format_srt_time(gap_start)} → "
+                                f"{format_srt_time(gap_end)}) could not be "
+                                "rendered."
+                            )
                         segments.append(gap_path)
 
                     if include_media_between and 0 in gap_before:
@@ -2007,11 +2141,19 @@ class MediaExportWorker(QThread):
                         segment_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.{ext}"
                         )
-                        self._render_video_line(
-                            item, step_durations, audio_path, segment_path, ext,
-                            video_info, artwork_path, burn_subtitles,
-                            use_ass_styling, tmp_dir, row_idx
-                        )
+                        try:
+                            self._render_video_line(
+                                item, step_durations, audio_path,
+                                segment_path, ext,
+                                video_info, artwork_path, burn_subtitles,
+                                use_ass_styling, tmp_dir, row_idx
+                            )
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Line {item['source_index']} "
+                                f"({format_srt_time(item['start'])} → "
+                                f"{format_srt_time(item['end'])}): {exc}"
+                            ) from exc
                         segments.append(segment_path)
 
                         if include_media_between:
@@ -2184,73 +2326,7 @@ class MediaExportWorker(QThread):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _probe_video_info(self) -> dict | None:
-        if not self.media_path or not os.path.isfile(self.media_path):
-            return None
-        cmd = [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v",
-            "-show_entries",
-            "stream=index,width,height,avg_frame_rate:"
-            "stream_disposition=attached_pic",
-            "-of", "json",
-            self.media_path,
-        ]
-        try:
-            output = subprocess.check_output(
-                cmd, text=True, stderr=subprocess.DEVNULL
-            )
-            data = json.loads(output)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
-
-        streams = data.get("streams") if isinstance(data, dict) else None
-        if not streams:
-            return None
-
-        artwork = None
-        for stream in streams:
-            try:
-                width = int(stream.get("width") or 0)
-                height = int(stream.get("height") or 0)
-            except (TypeError, ValueError):
-                continue
-            if width <= 0 or height <= 0:
-                continue
-            width -= width % 2
-            height -= height % 2
-
-            disposition = stream.get("disposition") or {}
-            attached = bool(disposition.get("attached_pic"))
-            if attached:
-                if artwork is None:
-                    artwork = {
-                        "attached_pic": True,
-                        "stream_index": int(stream.get("index") or 0),
-                        "width": width,
-                        "height": height,
-                    }
-                continue
-
-            fps = 0.0
-            rate = str(stream.get("avg_frame_rate") or "")
-            if "/" in rate:
-                try:
-                    numerator, denominator = rate.split("/", 1)
-                    if int(denominator) > 0:
-                        candidate = int(numerator) / int(denominator)
-                        if 1.0 <= candidate <= 120.0:
-                            fps = candidate
-                except (TypeError, ValueError, ZeroDivisionError):
-                    pass
-            if fps > 0.0:
-                return {
-                    "attached_pic": False,
-                    "width": width,
-                    "height": height,
-                    "fps": fps,
-                }
-
-        return artwork
+        return probe_video_info(self.media_path)
 
     def _extract_cover_art(self, tmp_dir: str, stream_index: int = 0) -> str:
         if not self.media_path or not os.path.isfile(self.media_path):
@@ -3002,10 +3078,11 @@ class MediaExportWorker(QThread):
         video_info: dict | None,
         artwork_path: str,
         tmp_dir: str,
-        tag: int
+        tag: int,
+        min_gap_sec: float
     ) -> bool:
         duration = max(0.0, end - start)
-        if duration <= 0.001 or not os.path.isfile(audio_path):
+        if duration <= min_gap_sec or not os.path.isfile(audio_path):
             return False
         self._render_video_line(
             self._gap_item(start, end),
@@ -3461,6 +3538,7 @@ class ExportMediaClipsDialog(QDialog):
         has_translations: bool,
         translation_locale: str = "",
         media_is_video: bool = False,
+        tiny_gap_provider=None,
         parent=None
     ):
         super().__init__(parent)
@@ -3468,6 +3546,7 @@ class ExportMediaClipsDialog(QDialog):
         self.resize(760, 480)
         self._line_count = line_count
         self._translation_locale = translation_locale
+        self._tiny_gap_provider = tiny_gap_provider
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -3907,6 +3986,66 @@ class ExportMediaClipsDialog(QDialog):
                 f"separate .{ext} files{video_note}."
             )
             ok_btn.setText("Choose Folder and Export")
+
+    def accept(self):
+        ext = str(self.combo_format.currentData())
+        if (
+            self.chk_concatenate.isChecked()
+            and self.chk_include_media.isChecked()
+            and ext in VIDEO_EXPORT_FORMATS
+            and self._tiny_gap_provider is not None
+        ):
+            try:
+                tiny_gaps, min_gap_sec = self._tiny_gap_provider(
+                    self._current_sequence(),
+                    self.spin_padding.value(),
+                    self.chk_exclude_intro_outro.isChecked()
+                )
+            except Exception:
+                tiny_gaps, min_gap_sec = [], 0.0
+
+            if tiny_gaps:
+                details = []
+                for gap in tiny_gaps[:5]:
+                    if gap["kind"] == "intro":
+                        label = "Intro"
+                    elif gap["kind"] == "outro":
+                        label = "Outro"
+                    else:
+                        label = f"After line {gap['after_line']}"
+                    details.append(
+                        f"{label}: {format_srt_time(gap['start'])} → "
+                        f"{format_srt_time(gap['end'])} "
+                        f"({gap['duration'] * 1000:.0f} ms)"
+                    )
+                if len(tiny_gaps) > 5:
+                    details.append(f"...and {len(tiny_gaps) - 5} more.")
+
+                box = QMessageBox(self)
+                box.setWindowTitle("Media Gaps Too Short")
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setText(
+                    f"{len(tiny_gaps)} media gap(s) are "
+                    f"{min_gap_sec * 1000:.0f} ms or shorter and "
+                    "will be skipped."
+                )
+                box.setInformativeText(
+                    "\n".join(details)
+                    + "\n\nContinue with these gaps skipped?"
+                )
+                continue_btn = box.addButton(
+                    "Continue and Skip Gaps",
+                    QMessageBox.ButtonRole.AcceptRole
+                )
+                back_btn = box.addButton(
+                    "Back to Settings",
+                    QMessageBox.ButtonRole.RejectRole
+                )
+                box.setDefaultButton(back_btn)
+                box.exec()
+                if box.clickedButton() is not continue_btn:
+                    return
+        super().accept()
 
     def get_options(self) -> dict:
         mode = "concat" if self.chk_concatenate.isChecked() else "separate"
@@ -10119,6 +10258,60 @@ class SubtitleEditor(QMainWindow):
                 )
             )
 
+    def _tiny_media_gaps(
+        self,
+        sequence: list[dict],
+        padding_ms: int,
+        exclude_intro_outro: bool
+    ) -> tuple[list[dict], float]:
+        min_gap_sec = MIN_MEDIA_GAP_SEC
+        subs = sorted(self.subtitles, key=lambda s: s["start"])
+        needs_orig = sequence_has_type(sequence, SEQUENCE_ORIGINAL)
+        needs_trans = sequence_has_type(sequence, SEQUENCE_TRANSLATION)
+        items = build_media_export_items(
+            subs,
+            self._duration_sec,
+            padding_ms / 1000.0,
+            needs_orig,
+            needs_trans
+        )
+        if not items:
+            return [], min_gap_sec
+
+        gap_before, gap_after_last = compute_media_gaps(
+            items,
+            self._duration_sec,
+            True,
+            exclude_intro_outro,
+            0.001
+        )
+        tiny: list[dict] = []
+        for index, (start, end) in sorted(gap_before.items()):
+            duration = end - start
+            if duration <= min_gap_sec:
+                after_line = (
+                    items[index - 1]["source_index"] if index > 0 else None
+                )
+                tiny.append({
+                    "kind": "intro" if index == 0 else "between",
+                    "after_line": after_line,
+                    "start": start,
+                    "end": end,
+                    "duration": duration,
+                })
+        if gap_after_last is not None:
+            start, end = gap_after_last
+            duration = end - start
+            if duration <= min_gap_sec:
+                tiny.append({
+                    "kind": "outro",
+                    "after_line": None,
+                    "start": start,
+                    "end": end,
+                    "duration": duration,
+                })
+        return tiny, min_gap_sec
+
     def export_media_clips(self):
         if not self.subtitles:
             QMessageBox.information(
@@ -10176,6 +10369,7 @@ class SubtitleEditor(QMainWindow):
             has_translations=has_translations,
             translation_locale=self.translation_locale,
             media_is_video=media_is_video,
+            tiny_gap_provider=self._tiny_media_gaps,
             parent=self
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
