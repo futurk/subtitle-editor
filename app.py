@@ -25,14 +25,15 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
     QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
     QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
-    QProgressDialog, QDoubleSpinBox, QGroupBox
+    QProgressDialog, QDoubleSpinBox, QGroupBox, QStyleFactory
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtGui import QAction, QKeySequence, QColor, QBrush, QPalette, QOpenGLContext
 from PyQt6.QtCore import (
-    Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, QSettings, pyqtSignal
+    Qt, QUrl, QEvent, QSize, QPointF, QRectF, QObject, QThread, QTimer, QSettings,
+    QCoreApplication, QLibraryInfo, QProcess, pyqtSignal
 )
 
 try:
@@ -940,6 +941,9 @@ APPEARANCE_AUTO = "auto"
 APPEARANCE_DARK = "dark"
 APPEARANCE_LIGHT = "light"
 _AUTO_DARK_CACHE: bool | None = None
+_AUTO_DARK_CACHE_LOADED = False
+_ORIGINAL_STYLE_NAME: str | None = None
+_ORIGINAL_PALETTE: QPalette | None = None
 
 
 def load_appearance_preference() -> str:
@@ -960,9 +964,138 @@ def save_appearance_preference(preference: str):
     settings.sync()
 
 
+def _bundled_qt_version() -> tuple[int, int, int] | None:
+    try:
+        version = QLibraryInfo.version()
+        return (
+            int(version.majorVersion()),
+            int(version.minorVersion()),
+            int(version.microVersion()),
+        )
+    except Exception:
+        return None
+
+
+def _system_qt_version() -> tuple[int, int, int] | None:
+    candidates = [
+        "/usr/lib/libQt6Core.so.6",
+        "/usr/lib64/libQt6Core.so.6",
+        "/usr/local/lib/libQt6Core.so.6",
+        "/usr/lib/x86_64-linux-gnu/libQt6Core.so.6",
+        "/usr/lib/aarch64-linux-gnu/libQt6Core.so.6",
+    ]
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        real_path = os.path.realpath(path)
+        match = re.search(
+            r"libQt6Core\.so\.(\d+)\.(\d+)(?:\.(\d+))?",
+            os.path.basename(real_path)
+        )
+        if match:
+            return (
+                int(match.group(1)),
+                int(match.group(2)),
+                int(match.group(3) or 0),
+            )
+    return None
+
+
+def _system_qt_plugin_dirs() -> list[str]:
+    candidates = [
+        "/usr/lib/qt6/plugins",
+        "/usr/lib64/qt6/plugins",
+        "/usr/lib/x86_64-linux-gnu/qt6/plugins",
+        "/usr/lib/aarch64-linux-gnu/qt6/plugins",
+        "/usr/local/lib/qt6/plugins",
+    ]
+    result: list[str] = []
+    for path in candidates:
+        if not os.path.isdir(path):
+            continue
+        if (
+            os.path.isdir(os.path.join(path, "platformthemes"))
+            or os.path.isdir(os.path.join(path, "styles"))
+        ):
+            result.append(path)
+    return result
+
+
+def configure_qt_plugin_paths():
+    """Expose system Qt theme/style plugins to a wheel-bundled PyQt6."""
+    theme = os.environ.get("QT_QPA_PLATFORMTHEME", "").strip()
+    style_override = os.environ.get("QT_STYLE_OVERRIDE", "").strip()
+    if not theme and not style_override:
+        return
+    system_dirs = _system_qt_plugin_dirs()
+    if not system_dirs:
+        return
+    bundled_version = _bundled_qt_version()
+    system_version = _system_qt_version()
+    if (
+        bundled_version is not None
+        and system_version is not None
+        and bundled_version[:2] != system_version[:2]
+    ):
+        print(
+            "Warning: system Qt "
+            f"{system_version[0]}.{system_version[1]} does not match "
+            f"bundled Qt {bundled_version[0]}.{bundled_version[1]}; "
+            "system Qt theme/style plugins are disabled.",
+            file=sys.stderr,
+        )
+        return
+    try:
+        bundled_dir = QLibraryInfo.path(
+            QLibraryInfo.LibraryPath.PluginsPath
+        )
+    except Exception:
+        bundled_dir = ""
+    existing = os.environ.get("QT_PLUGIN_PATH", "")
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in [bundled_dir, *existing.split(os.pathsep), *system_dirs]:
+        entry = str(entry).strip()
+        if not entry:
+            continue
+        key = (
+            os.path.realpath(entry)
+            if os.path.exists(entry)
+            else entry
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(entry)
+    if paths:
+        os.environ["QT_PLUGIN_PATH"] = os.pathsep.join(paths)
+
+
+def _platform_theme_plugin_available() -> bool:
+    theme = os.environ.get("QT_QPA_PLATFORMTHEME", "").strip()
+    if not theme or theme.lower() == "generic":
+        return False
+    candidates = {f"lib{theme}.so", f"libq{theme}.so"}
+    if theme in ("qt6ct", "qt5ct"):
+        candidates.add("libqt6ct.so")
+    try:
+        library_paths = QCoreApplication.libraryPaths()
+    except Exception:
+        return False
+    for base in library_paths:
+        if not base:
+            continue
+        theme_dir = os.path.join(base, "platformthemes")
+        for name in candidates:
+            if os.path.isfile(os.path.join(theme_dir, name)):
+                return True
+    return False
+
+
 def clear_auto_theme_cache():
-    global _AUTO_DARK_CACHE
+    global _AUTO_DARK_CACHE, _AUTO_DARK_CACHE_LOADED
     _AUTO_DARK_CACHE = None
+    _AUTO_DARK_CACHE_LOADED = False
 
 
 def _gnome_family_desktop() -> bool:
@@ -973,18 +1106,18 @@ def _gnome_family_desktop() -> bool:
     )
 
 
-def _desktop_prefers_dark() -> bool:
-    global _AUTO_DARK_CACHE
-    if _AUTO_DARK_CACHE is not None:
+def _desktop_dark_state() -> bool | None:
+    global _AUTO_DARK_CACHE, _AUTO_DARK_CACHE_LOADED
+    if _AUTO_DARK_CACHE_LOADED:
         return _AUTO_DARK_CACHE
 
-    dark = False
+    state: bool | None = None
 
     gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
-    if "dark" in gtk_theme:
-        dark = True
+    if gtk_theme:
+        state = "dark" in gtk_theme
 
-    if not dark and _gnome_family_desktop():
+    if state is None and _gnome_family_desktop():
         try:
             result = subprocess.run(
                 [
@@ -996,13 +1129,16 @@ def _desktop_prefers_dark() -> bool:
                 text=True,
                 timeout=2,
             )
-            value = (result.stdout or "").strip().lower()
-            if "prefer-dark" in value or value.endswith("dark'"):
-                dark = True
+            if result.returncode == 0:
+                value = (result.stdout or "").strip().lower()
+                if "prefer-dark" in value or value.endswith("dark'"):
+                    state = True
+                elif "prefer-light" in value or value.endswith("light'"):
+                    state = False
         except (OSError, subprocess.SubprocessError):
             pass
 
-        if not dark:
+        if state is None:
             try:
                 result = subprocess.run(
                     [
@@ -1014,23 +1150,36 @@ def _desktop_prefers_dark() -> bool:
                     text=True,
                     timeout=2,
                 )
-                if "dark" in (result.stdout or "").lower():
-                    dark = True
+                if result.returncode == 0:
+                    gtk_value = (result.stdout or "").strip().lower()
+                    if gtk_value:
+                        state = "dark" in gtk_value
             except (OSError, subprocess.SubprocessError):
                 pass
 
-    _AUTO_DARK_CACHE = dark
-    return dark
+    _AUTO_DARK_CACHE = state
+    _AUTO_DARK_CACHE_LOADED = True
+    return state
 
 
-def detect_system_dark(app: QApplication) -> bool:
+def _desktop_prefers_dark() -> bool:
+    return bool(_desktop_dark_state())
+
+
+def _detect_system_scheme(app: QApplication) -> bool | None:
     scheme = app.styleHints().colorScheme()
     if scheme == Qt.ColorScheme.Dark:
         return True
-    # Do not stop on Light: Qt may not be reading the desktop theme.
-    if _desktop_prefers_dark():
-        return True
-    return False
+    desktop_state = _desktop_dark_state()
+    if desktop_state is not None:
+        return desktop_state
+    if scheme == Qt.ColorScheme.Light:
+        return False
+    return None
+
+
+def detect_system_dark(app: QApplication) -> bool:
+    return bool(_detect_system_scheme(app))
 
 
 def _build_dark_palette() -> QPalette:
@@ -1123,6 +1272,109 @@ def _build_light_palette() -> QPalette:
     return palette
 
 
+def _qt6ct_configured_style() -> str:
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = xdg_config if xdg_config else os.path.expanduser("~/.config")
+    path = os.path.join(base, "qt6ct", "qt6ct.conf")
+    if not os.path.isfile(path):
+        return ""
+    try:
+        settings = QSettings(path, QSettings.Format.IniFormat)
+        value = settings.value("Appearance/style", "")
+        return str(value or "").strip()
+    except Exception:
+        return ""
+
+
+def _original_style_is_adwaita(style_name: str) -> bool:
+    lowered = str(style_name or "").strip().lower()
+    if "adwaita" in lowered:
+        return True
+    theme = os.environ.get("QT_QPA_PLATFORMTHEME", "").strip().lower()
+    if "qt6ct" in lowered or theme in ("qt6ct", "qt5ct"):
+        return _qt6ct_configured_style().lower().startswith("adwaita")
+    return False
+
+
+def _style_palette(style_name: str) -> QPalette | None:
+    try:
+        style = QStyleFactory.create(style_name)
+        if style is not None:
+            return style.standardPalette()
+    except Exception:
+        pass
+    return None
+
+
+def _capture_original_appearance(app: QApplication):
+    global _ORIGINAL_STYLE_NAME, _ORIGINAL_PALETTE
+    if _ORIGINAL_STYLE_NAME is not None:
+        return
+    _ORIGINAL_STYLE_NAME = app.style().objectName()
+    _ORIGINAL_PALETTE = QPalette(app.palette())
+
+
+def _palette_matches(current: QPalette, target: QPalette) -> bool:
+    roles = (
+        QPalette.ColorRole.Window,
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Base,
+        QPalette.ColorRole.AlternateBase,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.Button,
+        QPalette.ColorRole.ButtonText,
+        QPalette.ColorRole.Highlight,
+        QPalette.ColorRole.HighlightedText,
+        QPalette.ColorRole.ToolTipBase,
+        QPalette.ColorRole.ToolTipText,
+        QPalette.ColorRole.Link,
+    )
+    for role in roles:
+        if current.color(role) != target.color(role):
+            return False
+    return True
+
+
+def _resolve_appearance(
+    app: QApplication,
+    desired_dark: bool
+) -> tuple[str, QPalette]:
+    _capture_original_appearance(app)
+    orig_style = _ORIGINAL_STYLE_NAME or app.style().objectName()
+    orig_palette = _ORIGINAL_PALETTE or QPalette(app.palette())
+    orig_dark = orig_palette.window().color().lightness() < 128
+    style_keys = set(QStyleFactory.keys())
+    adwaita_like = _original_style_is_adwaita(orig_style)
+
+    if desired_dark:
+        if adwaita_like and "Adwaita-Dark" in style_keys:
+            palette = _style_palette("Adwaita-Dark")
+            if (
+                palette is not None
+                and palette.window().color().lightness() < 128
+            ):
+                return "Adwaita-Dark", palette
+        if orig_dark:
+            return orig_style, orig_palette
+        return orig_style, _build_dark_palette()
+
+    current_dark = app.palette().window().color().lightness() < 128
+    if adwaita_like and not orig_dark:
+        return orig_style, orig_palette
+    if orig_dark:
+        if adwaita_like and "Adwaita" in style_keys:
+            palette = _style_palette("Adwaita")
+            if (
+                palette is not None
+                and palette.window().color().lightness() >= 128
+            ):
+                return "Adwaita", palette
+        return orig_style, _build_light_palette()
+    if current_dark:
+        return orig_style, _build_light_palette()
+    return orig_style, orig_palette
+
+
 def apply_appearance(
     app: QApplication,
     preference: str | None = None,
@@ -1133,19 +1385,29 @@ def apply_appearance(
         preference = load_appearance_preference()
     if refresh_detection:
         clear_auto_theme_cache()
+    _capture_original_appearance(app)
 
     if preference == APPEARANCE_DARK:
         effective_dark = True
     elif preference == APPEARANCE_LIGHT:
         effective_dark = False
     else:
-        effective_dark = detect_system_dark(app)
+        system_scheme = _detect_system_scheme(app)
+        if system_scheme is None and _platform_theme_plugin_available():
+            return app.palette().window().color().lightness() < 128
+        effective_dark = bool(system_scheme)
 
-    current_dark = app.palette().window().color().lightness() < 128
-    if effective_dark and not current_dark:
-        app.setPalette(_build_dark_palette())
-    elif not effective_dark and current_dark:
-        app.setPalette(_build_light_palette())
+    target_style, target_palette = _resolve_appearance(app, effective_dark)
+    style_changed = (
+        app.style().objectName().lower() != target_style.lower()
+    )
+    if style_changed:
+        try:
+            app.setStyle(target_style)
+        except Exception:
+            style_changed = False
+    if style_changed or not _palette_matches(app.palette(), target_palette):
+        app.setPalette(target_palette)
     return effective_dark
 
 
@@ -8855,6 +9117,106 @@ class SubtitleEditor(QMainWindow):
                 self._on_system_color_scheme_changed
             )
 
+        self._closing = False
+        self._theme_monitor_proc = None
+        self._theme_monitor_buffer = ""
+        self._theme_monitor_restart_timer = QTimer(self)
+        self._theme_monitor_restart_timer.setSingleShot(True)
+        self._theme_monitor_restart_timer.setInterval(1000)
+        self._theme_monitor_restart_timer.timeout.connect(
+            self._start_system_theme_monitor
+        )
+        self._theme_monitor_debounce = QTimer(self)
+        self._theme_monitor_debounce.setSingleShot(True)
+        self._theme_monitor_debounce.setInterval(50)
+        self._theme_monitor_debounce.timeout.connect(
+            self._on_system_color_scheme_changed
+        )
+        self._init_system_theme_monitor()
+
+    def _init_system_theme_monitor(self):
+        if not _gnome_family_desktop() or not shutil.which("gsettings"):
+            return
+        self._start_system_theme_monitor()
+
+    def _start_system_theme_monitor(self):
+        if self._closing or self._theme_monitor_proc is not None:
+            return
+        if not _gnome_family_desktop() or not shutil.which("gsettings"):
+            return
+        proc = QProcess(self)
+        stdbuf = shutil.which("stdbuf")
+        if stdbuf:
+            proc.setProgram(stdbuf)
+            proc.setArguments([
+                "-oL", "gsettings", "monitor",
+                "org.gnome.desktop.interface"
+            ])
+        else:
+            proc.setProgram("gsettings")
+            proc.setArguments([
+                "monitor", "org.gnome.desktop.interface"
+            ])
+        proc.setProcessChannelMode(
+            QProcess.ProcessChannelMode.MergedChannels
+        )
+        proc.readyReadStandardOutput.connect(self._on_theme_monitor_output)
+        proc.finished.connect(self._on_theme_monitor_finished)
+        proc.errorOccurred.connect(self._on_theme_monitor_error)
+        self._theme_monitor_proc = proc
+        self._theme_monitor_buffer = ""
+        proc.start()
+
+    def _on_theme_monitor_output(self):
+        proc = self._theme_monitor_proc
+        if proc is None:
+            return
+        data = bytes(proc.readAllStandardOutput()).decode(
+            "utf-8", errors="ignore"
+        )
+        if not data:
+            return
+        self._theme_monitor_buffer += data
+        while "\n" in self._theme_monitor_buffer:
+            line, self._theme_monitor_buffer = (
+                self._theme_monitor_buffer.split("\n", 1)
+            )
+            lowered = line.lower()
+            if "color-scheme" in lowered or "gtk-theme" in lowered:
+                self._theme_monitor_debounce.start()
+
+    def _on_theme_monitor_finished(self, *_args):
+        proc = self._theme_monitor_proc
+        self._theme_monitor_proc = None
+        if proc is not None:
+            proc.deleteLater()
+        if not self._closing:
+            self._theme_monitor_restart_timer.start()
+
+    def _on_theme_monitor_error(self, *_args):
+        proc = self._theme_monitor_proc
+        if proc is None:
+            return
+        if proc.error() == QProcess.ProcessError.FailedToStart:
+            self._theme_monitor_proc = None
+            proc.deleteLater()
+            if not self._closing:
+                self._theme_monitor_restart_timer.start()
+
+    def _stop_system_theme_monitor(self):
+        self._closing = True
+        self._theme_monitor_restart_timer.stop()
+        self._theme_monitor_debounce.stop()
+        proc = self._theme_monitor_proc
+        self._theme_monitor_proc = None
+        if proc is not None:
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.terminate()
+                if not proc.waitForFinished(500):
+                    proc.kill()
+                    proc.waitForFinished(500)
+            proc.deleteLater()
+
     def _on_system_color_scheme_changed(self, *_args):
         if load_appearance_preference() != APPEARANCE_AUTO:
             return
@@ -9757,6 +10119,7 @@ class SubtitleEditor(QMainWindow):
         return super().eventFilter(obj, event)
 
     def closeEvent(self, event):
+        self._stop_system_theme_monitor()
         self._playhead_timer.stop()
         self._cancel_waveform_worker()
         for worker in list(self._retiring_waveform_workers):
@@ -11337,6 +11700,7 @@ class SubtitleEditor(QMainWindow):
 
 
 if __name__ == "__main__":
+    configure_qt_plugin_paths()
     app = QApplication(sys.argv)
     try:
         locale.setlocale(locale.LC_NUMERIC, "C")
