@@ -63,6 +63,9 @@ ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 VIDEO_EXPORT_FORMATS = {"mp4", "mkv", "webm"}
 MIN_MEDIA_GAP_SEC = 0.02
+EXPORT_CACHE_VERSION = 1
+EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
+EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
 DEFAULT_VIDEO_HEIGHT = 720
 DEFAULT_VIDEO_FPS = 30
@@ -1763,17 +1766,86 @@ def compute_media_gaps(
     return gap_before, gap_after_last
 
 
-def _media_export_temp_parent() -> str:
+def _partial_file_path(path: str) -> str:
+    root, ext = os.path.splitext(path)
+    return f"{root}.part{ext}"
+
+
+def _export_cache_root() -> str:
     xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = xdg_cache if xdg_cache else os.path.expanduser("~/.cache")
-    parent = os.path.join(base, "subtitle-editor", "tmp")
+    root = os.path.join(base, "subtitle-editor", "export_cache")
     try:
-        os.makedirs(parent, exist_ok=True)
-        if not os.access(parent, os.W_OK):
-            raise OSError("Export temp directory is not writable.")
-        return parent
+        os.makedirs(root, exist_ok=True)
+        if not os.access(root, os.W_OK):
+            raise OSError("Export cache directory is not writable.")
+        return root
     except OSError:
-        return tempfile.gettempdir()
+        fallback = os.path.join(
+            tempfile.gettempdir(), "subtitle-editor-export-cache"
+        )
+        try:
+            os.makedirs(fallback, exist_ok=True)
+            return fallback
+        except OSError:
+            return tempfile.gettempdir()
+
+
+def _directory_size(path: str) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _evict_export_cache(cache_root: str, keep_dir: str):
+    keep_abs = os.path.abspath(keep_dir) if keep_dir else ""
+    now = time.time()
+    entries: list[tuple[float, str]] = []
+    try:
+        names = os.listdir(cache_root)
+    except OSError:
+        return
+
+    for name in names:
+        full = os.path.join(cache_root, name)
+        if not os.path.isdir(full):
+            continue
+        if keep_abs and os.path.abspath(full) == keep_abs:
+            continue
+        try:
+            mtime = os.path.getmtime(full)
+        except OSError:
+            continue
+        entries.append((mtime, full))
+
+    for mtime, full in sorted(entries):
+        if now - mtime > EXPORT_CACHE_MAX_AGE_SEC:
+            shutil.rmtree(full, ignore_errors=True)
+
+    remaining = [
+        (mtime, full) for mtime, full in entries
+        if os.path.isdir(full)
+    ]
+    total = sum(_directory_size(full) for _mtime, full in remaining)
+    if total <= EXPORT_CACHE_MAX_BYTES:
+        return
+
+    for mtime, full in sorted(remaining):
+        if total <= EXPORT_CACHE_MAX_BYTES:
+            break
+        if now - mtime < 3600:
+            continue
+        size = _directory_size(full)
+        shutil.rmtree(full, ignore_errors=True)
+        total -= size
 
 
 # --- Background Media Export Worker (QThread) ---
@@ -1800,9 +1872,79 @@ class MediaExportWorker(QThread):
         self.options = options
         self.target_path = target_path
         self._cancelled = False
+        self._job_dir = ""
 
     def cancel(self):
         self._cancelled = True
+
+    @staticmethod
+    def _file_ready(path: str) -> bool:
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    @staticmethod
+    def _wav_ready(path: str) -> bool:
+        try:
+            with wave.open(path, "rb") as handle:
+                return handle.getnframes() > 0 and handle.getframerate() > 0
+        except (OSError, wave.Error):
+            return False
+
+    @staticmethod
+    def _clean_part_files(directory: str):
+        if not directory or not os.path.isdir(directory):
+            return
+        for root, _dirs, files in os.walk(directory):
+            for name in files:
+                if ".part." not in name:
+                    continue
+                try:
+                    os.remove(os.path.join(root, name))
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _transfer_cached_file(cache_path: str, target_path: str):
+        target_dir = os.path.dirname(target_path)
+        part_path = _partial_file_path(target_path)
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except OSError:
+            pass
+        try:
+            try:
+                os.link(cache_path, part_path)
+            except OSError:
+                shutil.copy2(cache_path, part_path)
+            os.replace(part_path, target_path)
+        except Exception:
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            raise
+
+    def _cache_key(self, signature: dict) -> str:
+        payload = json.dumps(
+            signature,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _cache_note(self) -> str:
+        if self._job_dir:
+            return (
+                "\n\nCompleted segments were cached. Retrying this export "
+                "with the same media and settings will resume from the "
+                "cached work."
+            )
+        return ""
 
     def run(self):
         mode = self.options["mode"]                         # "separate" | "concat"
@@ -1872,10 +2014,67 @@ class MediaExportWorker(QThread):
         if mode == "concat":
             total_steps += 1
         step = 0
-        tmp_dir = tempfile.mkdtemp(
-            prefix="sub_editor_export_",
-            dir=_media_export_temp_parent()
-        )
+        media_stat = None
+        if self.media_path:
+            try:
+                media_stat_obj = os.stat(self.media_path)
+                media_stat = {
+                    "path": os.path.realpath(self.media_path),
+                    "size": media_stat_obj.st_size,
+                    "mtime_ns": media_stat_obj.st_mtime_ns,
+                }
+            except OSError:
+                media_stat = {"path": self.media_path}
+        subs_sig = [
+            {
+                "start": float(sub.get("start", 0.0)),
+                "end": float(sub.get("end", 0.0)),
+                "text": str(sub.get("text", "")),
+                "translation": str(sub.get("translation", "")),
+            }
+            for sub in sorted(
+                self.subtitles, key=lambda s: s.get("start", 0.0)
+            )
+        ]
+        signature = {
+            "version": EXPORT_CACHE_VERSION,
+            "media": media_stat,
+            "duration_sec": float(self.duration_sec),
+            "subtitles": subs_sig,
+            "options": {
+                "mode": mode,
+                "ext": ext,
+                "sequence": sequence,
+                "leading_silence_ms": int(round(leading_silence_sec * 1000)),
+                "padding_ms": int(round(padding_sec * 1000)),
+                "line_pause_ms": int(round(line_pause_sec * 1000)),
+                "include_media_between": include_media_between,
+                "exclude_intro_outro": exclude_intro_outro,
+                "tts_locale": tts_locale,
+                "tts_voice": tts_voice,
+                "tts_config": tts_config,
+                "burn_subtitles": burn_subtitles,
+                "use_ass_styling": use_ass_styling,
+            },
+        }
+        try:
+            cache_root = _export_cache_root()
+            job_key = self._cache_key(signature)
+            tmp_dir = os.path.join(cache_root, job_key)
+            os.makedirs(tmp_dir, exist_ok=True)
+            self._job_dir = tmp_dir
+            try:
+                os.utime(tmp_dir, None)
+            except OSError:
+                pass
+            _evict_export_cache(cache_root, tmp_dir)
+            self._clean_part_files(tmp_dir)
+        except OSError as exc:
+            self.export_failed.emit(
+                f"Could not prepare the export cache directory:\n{exc}"
+            )
+            return
+        succeeded = False
 
         try:
             artwork_path = ""
@@ -1903,73 +2102,112 @@ class MediaExportWorker(QThread):
             if needs_trans:
                 stage_start = step
                 stage_end = step + len(items)
-                tts_items = [item for item in items if item["translation"]]
+                tts_dir = os.path.join(tmp_dir, "tts")
+                os.makedirs(tts_dir, exist_ok=True)
+                staging_dir = os.path.join(tmp_dir, "tts_staging")
+                if os.path.isdir(staging_dir):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
 
-                if tts_items:
+                tts_items = [item for item in items if item["translation"]]
+                missing_tts: list[tuple[dict, str]] = []
+                for item in tts_items:
+                    target_path = os.path.join(
+                        tts_dir, f"tts_{item['source_index']:05d}.wav"
+                    )
+                    if self._wav_ready(target_path):
+                        item["tts_wav"] = target_path
+                    else:
+                        missing_tts.append((item, target_path))
+
+                if missing_tts:
+                    os.makedirs(staging_dir, exist_ok=True)
+
                     def on_tts_progress(done: int, total: int):
                         self.progress_updated.emit(
-                            stage_start + min(done, len(items)),
+                            stage_start + min(done, len(missing_tts)),
                             total_steps,
                             f"Synthesizing offline TTS ({done}/{total})..."
                         )
 
                     try:
-                        wav_paths = OfflineTTSEngine.synthesize_many_to_wav(
-                            [item["translation"] for item in tts_items],
-                            os.path.join(tmp_dir, "tts"),
-                            locale_code=tts_locale,
-                            voice_id=tts_voice,
-                            config=tts_config,
-                            normalize=False,
-                            progress_callback=on_tts_progress
-                        )
-                        if len(wav_paths) != len(tts_items):
-                            raise RuntimeError(
-                                f"Batch TTS returned {len(wav_paths)} file(s) "
-                                f"for {len(tts_items)} line(s)."
+                        try:
+                            wav_paths = OfflineTTSEngine.synthesize_many_to_wav(
+                                [
+                                    item["translation"]
+                                    for item, _target in missing_tts
+                                ],
+                                staging_dir,
+                                locale_code=tts_locale,
+                                voice_id=tts_voice,
+                                config=tts_config,
+                                normalize=False,
+                                progress_callback=on_tts_progress
                             )
-                        for item, wav_path in zip(tts_items, wav_paths):
-                            item["tts_wav"] = wav_path
-                    except Exception as batch_error:
-                        self.progress_updated.emit(
-                            stage_start, total_steps,
-                            "Batch TTS failed; retrying line by line..."
-                        )
-                        for idx, item in enumerate(items, start=1):
-                            if self._cancelled:
-                                self.export_cancelled.emit()
-                                return
-                            step = stage_start + idx
-                            self.progress_updated.emit(
-                                step, total_steps,
-                                f"Synthesizing offline TTS ({idx}/{len(items)})..."
-                            )
-                            if not item["translation"]:
-                                continue
-                            wav_path = os.path.join(
-                                tmp_dir, f"tts_fallback_{idx:05d}.wav"
-                            )
-                            try:
-                                OfflineTTSEngine.synthesize_to_wav(
-                                    text=item["translation"],
-                                    out_wav_path=wav_path,
-                                    locale_code=tts_locale,
-                                    voice_id=tts_voice,
-                                    config=tts_config,
-                                    normalize=False
-                                )
-                            except Exception as exc:
+                            if len(wav_paths) != len(missing_tts):
                                 raise RuntimeError(
-                                    f"TTS failed for line {idx}: {exc}\n\n"
-                                    f"Batch attempt failed with:\n{batch_error}"
-                                ) from exc
-                            item["tts_wav"] = wav_path
+                                    f"Batch TTS returned {len(wav_paths)} file(s) "
+                                    f"for {len(missing_tts)} line(s)."
+                                )
+                            for (item, target_path), wav_path in zip(
+                                missing_tts, wav_paths
+                            ):
+                                os.replace(wav_path, target_path)
+                                item["tts_wav"] = target_path
+                        except Exception as batch_error:
+                            self.progress_updated.emit(
+                                stage_start, total_steps,
+                                "Batch TTS failed; retrying line by line..."
+                            )
+                            for idx, (item, target_path) in enumerate(
+                                missing_tts, start=1
+                            ):
+                                if self._cancelled:
+                                    self.export_cancelled.emit()
+                                    return
+                                step = stage_start + idx
+                                self.progress_updated.emit(
+                                    step, total_steps,
+                                    f"Synthesizing offline TTS "
+                                    f"({idx}/{len(missing_tts)})..."
+                                )
+                                part_path = _partial_file_path(target_path)
+                                try:
+                                    OfflineTTSEngine.synthesize_to_wav(
+                                        text=item["translation"],
+                                        out_wav_path=part_path,
+                                        locale_code=tts_locale,
+                                        voice_id=tts_voice,
+                                        config=tts_config,
+                                        normalize=False
+                                    )
+                                    os.replace(part_path, target_path)
+                                except Exception as exc:
+                                    try:
+                                        if os.path.exists(part_path):
+                                            os.remove(part_path)
+                                    except OSError:
+                                        pass
+                                    raise RuntimeError(
+                                        f"TTS failed for line "
+                                        f"{item['source_index']}: {exc}\n\n"
+                                        f"Batch attempt failed with:\n"
+                                        f"{batch_error}"
+                                    ) from exc
+                                item["tts_wav"] = target_path
+                    finally:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                else:
+                    self.progress_updated.emit(
+                        stage_start, total_steps,
+                        "Using cached offline TTS..."
+                    )
 
                 step = stage_end
 
             # Stage 2: Assemble via FFmpeg
             if mode == "separate":
                 exported_count = 0
+                separate_outputs: list[tuple[str, str]] = []
                 for idx, item in enumerate(items, start=1):
                     if self._cancelled:
                         self.export_cancelled.emit()
@@ -1979,61 +2217,111 @@ class MediaExportWorker(QThread):
                     out_file = os.path.join(self.target_path, filename)
 
                     if is_video:
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering audio for line {idx}/{len(items)}..."
-                        )
                         audio_path = os.path.join(
                             tmp_dir, f"line_{idx:05d}.wav"
                         )
+                        video_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.{ext}"
+                        )
                         line_media = source_audio_path or self.media_path
-                        self._render_single_line_file(
-                            item,
-                            sequence,
-                            leading_silence_sec,
-                            ["-c:a", "pcm_s16le"],
-                            audio_path,
-                            line_media
-                        )
-                        if not os.path.isfile(audio_path):
-                            continue
-                        step_durations = self._line_step_durations(
-                            item, sequence, line_media
-                        )
-                        if not step_durations:
-                            continue
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering video for line {idx}/{len(items)}..."
-                        )
-                        try:
-                            self._render_video_line(
-                                item, step_durations, audio_path, out_file, ext,
-                                video_info, artwork_path, burn_subtitles,
-                                use_ass_styling, tmp_dir, idx,
-                                leading_silence_sec
+                        audio_ready = self._wav_ready(audio_path)
+                        video_ready = self._file_ready(video_path)
+
+                        if video_ready:
+                            step += 2
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Using cached video for line "
+                                f"{idx}/{len(items)}..."
                             )
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Line {item['source_index']} "
-                                f"({format_srt_time(item['start'])} → "
-                                f"{format_srt_time(item['end'])}): {exc}"
-                            ) from exc
+                        else:
+                            step += 1
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Rendering audio for line "
+                                f"{idx}/{len(items)}..."
+                            )
+                            if not audio_ready:
+                                self._render_single_line_file(
+                                    item,
+                                    sequence,
+                                    leading_silence_sec,
+                                    ["-c:a", "pcm_s16le"],
+                                    audio_path,
+                                    line_media
+                                )
+                                audio_ready = self._wav_ready(audio_path)
+                            if not audio_ready:
+                                continue
+                            step_durations = self._line_step_durations(
+                                item, sequence, line_media
+                            )
+                            if not step_durations:
+                                continue
+                            step += 1
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Rendering video for line "
+                                f"{idx}/{len(items)}..."
+                            )
+                            try:
+                                self._render_video_line(
+                                    item, step_durations, audio_path,
+                                    video_path, ext,
+                                    video_info, artwork_path, burn_subtitles,
+                                    use_ass_styling, tmp_dir, idx,
+                                    leading_silence_sec
+                                )
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"Line {item['source_index']} "
+                                    f"({format_srt_time(item['start'])} → "
+                                    f"{format_srt_time(item['end'])}): {exc}"
+                                ) from exc
+                            video_ready = self._file_ready(video_path)
+                        if not video_ready:
+                            continue
+                        separate_outputs.append((video_path, out_file))
                     else:
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering clip ({idx}/{len(items)})..."
+                        clip_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.{ext}"
                         )
-                        self._render_single_line_file(
-                            item, sequence, leading_silence_sec,
-                            codec_args, out_file,
-                            source_audio_path or self.media_path
-                        )
+                        if self._file_ready(clip_path):
+                            step += 1
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Using cached clip for line "
+                                f"{idx}/{len(items)}..."
+                            )
+                        else:
+                            step += 1
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Rendering clip ({idx}/{len(items)})..."
+                            )
+                            self._render_single_line_file(
+                                item, sequence, leading_silence_sec,
+                                codec_args, clip_path,
+                                source_audio_path or self.media_path
+                            )
+                        if not self._file_ready(clip_path):
+                            continue
+                        separate_outputs.append((clip_path, out_file))
                     exported_count += 1
 
+                if self._cancelled:
+                    self.export_cancelled.emit()
+                    return
+                self.progress_updated.emit(
+                    step, total_steps,
+                    "Writing output files..."
+                )
+                for cache_path, out_file in separate_outputs:
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
+                    self._transfer_cached_file(cache_path, out_file)
+                succeeded = True
                 self.export_finished.emit(
                     f"Exported {exported_count} media clip(s) to:\n{self.target_path}"
                 )
@@ -2047,18 +2335,19 @@ class MediaExportWorker(QThread):
                         lead_path = os.path.join(
                             tmp_dir, f"leading_silence.{ext}"
                         )
-                        self._render_black_video(
-                            lead_path, leading_silence_sec,
-                            video_info, ext, tmp_dir, artwork_path
-                        )
-                        segments.append(lead_path)
-
                         lead_audio_path = os.path.join(
                             tmp_dir, "leading_silence.wav"
                         )
-                        self._write_silence_wav(
-                            lead_audio_path, leading_silence_sec
-                        )
+                        if not self._file_ready(lead_path):
+                            self._render_black_video(
+                                lead_path, leading_silence_sec,
+                                video_info, ext, tmp_dir, artwork_path
+                            )
+                        if not self._wav_ready(lead_audio_path):
+                            self._write_silence_wav(
+                                lead_audio_path, leading_silence_sec
+                            )
+                        segments.append(lead_path)
                         audio_segments.append(lead_audio_path)
                         segment_durations.append(
                             self._wav_duration(lead_audio_path)
@@ -2081,10 +2370,12 @@ class MediaExportWorker(QThread):
                         gap_audio_path = os.path.join(
                             tmp_dir, f"gap_audio_{gap_tag:05d}.wav"
                         )
-                        self._render_gap_audio(
-                            gap_start, gap_end, gap_audio_path, gap_media_path
-                        )
-                        if not os.path.isfile(gap_audio_path):
+                        if not self._wav_ready(gap_audio_path):
+                            self._render_gap_audio(
+                                gap_start, gap_end, gap_audio_path,
+                                gap_media_path
+                            )
+                        if not self._wav_ready(gap_audio_path):
                             self._write_silence_wav(
                                 gap_audio_path, gap_end - gap_start
                             )
@@ -2098,25 +2389,26 @@ class MediaExportWorker(QThread):
                         gap_path = os.path.join(
                             tmp_dir, f"gap_{gap_tag:05d}.{ext}"
                         )
-                        try:
-                            rendered_gap = self._render_gap_video(
-                                gap_start, gap_end, gap_audio_path, gap_path,
-                                ext, video_info, artwork_path, tmp_dir, gap_tag,
-                                min_gap_sec
-                            )
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Media gap {gap_tag}/{gap_count} "
-                                f"({format_srt_time(gap_start)} → "
-                                f"{format_srt_time(gap_end)}): {exc}"
-                            ) from exc
-                        if not rendered_gap:
-                            raise RuntimeError(
-                                f"Media gap {gap_tag}/{gap_count} "
-                                f"({format_srt_time(gap_start)} → "
-                                f"{format_srt_time(gap_end)}) could not be "
-                                "rendered."
-                            )
+                        if not self._file_ready(gap_path):
+                            try:
+                                rendered_gap = self._render_gap_video(
+                                    gap_start, gap_end, gap_audio_path,
+                                    gap_path, ext, video_info, artwork_path,
+                                    tmp_dir, gap_tag, min_gap_sec
+                                )
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"Media gap {gap_tag}/{gap_count} "
+                                    f"({format_srt_time(gap_start)} → "
+                                    f"{format_srt_time(gap_end)}): {exc}"
+                                ) from exc
+                            if not rendered_gap:
+                                raise RuntimeError(
+                                    f"Media gap {gap_tag}/{gap_count} "
+                                    f"({format_srt_time(gap_start)} → "
+                                    f"{format_srt_time(gap_end)}) could not "
+                                    "be rendered."
+                                )
                         segments.append(gap_path)
                         segment_durations.append(
                             self._wav_duration(gap_audio_path)
@@ -2139,15 +2431,16 @@ class MediaExportWorker(QThread):
                             tmp_dir, f"line_{row_idx:05d}.wav"
                         )
                         line_media = source_audio_path or self.media_path
-                        self._render_single_line_file(
-                            item,
-                            sequence,
-                            0.0,
-                            ["-c:a", "pcm_s16le"],
-                            audio_path,
-                            line_media
-                        )
-                        if not os.path.isfile(audio_path):
+                        if not self._wav_ready(audio_path):
+                            self._render_single_line_file(
+                                item,
+                                sequence,
+                                0.0,
+                                ["-c:a", "pcm_s16le"],
+                                audio_path,
+                                line_media
+                            )
+                        if not self._wav_ready(audio_path):
                             continue
 
                         step_durations = self._line_step_durations(
@@ -2164,19 +2457,20 @@ class MediaExportWorker(QThread):
                         segment_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.{ext}"
                         )
-                        try:
-                            self._render_video_line(
-                                item, step_durations, audio_path,
-                                segment_path, ext,
-                                video_info, artwork_path, burn_subtitles,
-                                use_ass_styling, tmp_dir, row_idx
-                            )
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Line {item['source_index']} "
-                                f"({format_srt_time(item['start'])} → "
-                                f"{format_srt_time(item['end'])}): {exc}"
-                            ) from exc
+                        if not self._file_ready(segment_path):
+                            try:
+                                self._render_video_line(
+                                    item, step_durations, audio_path,
+                                    segment_path, ext,
+                                    video_info, artwork_path, burn_subtitles,
+                                    use_ass_styling, tmp_dir, row_idx
+                                )
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"Line {item['source_index']} "
+                                    f"({format_srt_time(item['start'])} → "
+                                    f"{format_srt_time(item['end'])}): {exc}"
+                                ) from exc
                         segments.append(segment_path)
                         segment_durations.append(self._wav_duration(audio_path))
 
@@ -2187,18 +2481,19 @@ class MediaExportWorker(QThread):
                             pause_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.{ext}"
                             )
-                            self._render_black_video(
-                                pause_path, line_pause_sec,
-                                video_info, ext, tmp_dir, artwork_path
-                            )
-                            segments.append(pause_path)
-
                             pause_audio_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.wav"
                             )
-                            self._write_silence_wav(
-                                pause_audio_path, line_pause_sec
-                            )
+                            if not self._file_ready(pause_path):
+                                self._render_black_video(
+                                    pause_path, line_pause_sec,
+                                    video_info, ext, tmp_dir, artwork_path
+                                )
+                            if not self._wav_ready(pause_audio_path):
+                                self._write_silence_wav(
+                                    pause_audio_path, line_pause_sec
+                                )
+                            segments.append(pause_path)
                             audio_segments.append(pause_audio_path)
                             segment_durations.append(
                                 self._wav_duration(pause_audio_path)
@@ -2212,12 +2507,14 @@ class MediaExportWorker(QThread):
                         return
                     if not segments:
                         self.export_failed.emit(
-                            "No media segments were generated for concatenation."
+                            "No media segments were generated for "
+                            f"concatenation.{self._cache_note()}"
                         )
                         return
                     if not audio_segments:
                         self.export_failed.emit(
-                            "No audio segments were generated for concatenation."
+                            "No audio segments were generated for "
+                            f"concatenation.{self._cache_note()}"
                         )
                         return
 
@@ -2296,7 +2593,10 @@ class MediaExportWorker(QThread):
 
                     if leading_silence_sec > 0:
                         lead_path = os.path.join(tmp_dir, "leading_silence.wav")
-                        self._write_silence_wav(lead_path, leading_silence_sec)
+                        if not self._wav_ready(lead_path):
+                            self._write_silence_wav(
+                                lead_path, leading_silence_sec
+                            )
                         segments.append(lead_path)
 
                     gap_media_path = source_audio_path
@@ -2316,9 +2616,10 @@ class MediaExportWorker(QThread):
                         gap_path = os.path.join(
                             tmp_dir, f"gap_{gap_tag:05d}.wav"
                         )
-                        self._render_gap_audio(
-                            gap_start, gap_end, gap_path, gap_media_path
-                        )
+                        if not self._wav_ready(gap_path):
+                            self._render_gap_audio(
+                                gap_start, gap_end, gap_path, gap_media_path
+                            )
                         segments.append(gap_path)
 
                     if include_media_between and 0 in gap_before:
@@ -2336,15 +2637,16 @@ class MediaExportWorker(QThread):
                         segment_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.wav"
                         )
-                        self._render_single_line_file(
-                            item,
-                            sequence,
-                            0.0,
-                            ["-c:a", "pcm_s16le"],
-                            segment_path,
-                            source_audio_path or self.media_path
-                        )
-                        if not os.path.isfile(segment_path):
+                        if not self._wav_ready(segment_path):
+                            self._render_single_line_file(
+                                item,
+                                sequence,
+                                0.0,
+                                ["-c:a", "pcm_s16le"],
+                                segment_path,
+                                source_audio_path or self.media_path
+                            )
+                        if not self._wav_ready(segment_path):
                             continue
                         segments.append(segment_path)
 
@@ -2355,7 +2657,10 @@ class MediaExportWorker(QThread):
                             pause_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.wav"
                             )
-                            self._write_silence_wav(pause_path, line_pause_sec)
+                            if not self._wav_ready(pause_path):
+                                self._write_silence_wav(
+                                    pause_path, line_pause_sec
+                                )
                             segments.append(pause_path)
 
                     if include_media_between and gap_after_last is not None:
@@ -2366,7 +2671,8 @@ class MediaExportWorker(QThread):
                         return
                     if not segments:
                         self.export_failed.emit(
-                            "No audio segments were generated for concatenation."
+                            "No audio segments were generated for "
+                            f"concatenation.{self._cache_note()}"
                         )
                         return
 
@@ -2381,19 +2687,32 @@ class MediaExportWorker(QThread):
                 if self._cancelled:
                     self.export_cancelled.emit()
                     return
+                succeeded = True
                 self.export_finished.emit(
                     f"Exported {len(items)} line(s) into:\n{self.target_path}"
                 )
 
         except FileNotFoundError as e:
-            self.export_failed.emit(f"Required executable not found:\n{e}")
+            self.export_failed.emit(
+                f"Required executable not found:\n{e}{self._cache_note()}"
+            )
         except subprocess.CalledProcessError as e:
             err_detail = e.stderr.decode("utf-8", errors="ignore") if isinstance(e.stderr, bytes) else str(e)
-            self.export_failed.emit(f"Command failed:\n{err_detail or e}")
+            self.export_failed.emit(
+                f"Command failed:\n{err_detail or e}{self._cache_note()}"
+            )
         except Exception as e:
-            self.export_failed.emit(str(e))
+            self.export_failed.emit(f"{e}{self._cache_note()}")
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if succeeded:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                self._job_dir = ""
+            else:
+                self._clean_part_files(tmp_dir)
+                try:
+                    os.utime(tmp_dir, None)
+                except OSError:
+                    pass
 
     def _probe_video_info(self) -> dict | None:
         return probe_video_info(self.media_path)
@@ -2402,13 +2721,16 @@ class MediaExportWorker(QThread):
         if not self.media_path or not os.path.isfile(self.media_path):
             return ""
         path = os.path.join(tmp_dir, "cover_art.png")
+        if self._file_ready(path):
+            return path
+        part_path = _partial_file_path(path)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", os.path.abspath(self.media_path),
             "-map", f"0:{max(0, int(stream_index))}",
             "-frames:v", "1",
             "-c:v", "png",
-            path,
+            part_path,
         ]
         try:
             subprocess.run(
@@ -2418,9 +2740,15 @@ class MediaExportWorker(QThread):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            os.replace(part_path, path)
         except (OSError, subprocess.CalledProcessError):
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
             return ""
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
+        if self._file_ready(path):
             return path
         return ""
 
@@ -2477,6 +2805,7 @@ class MediaExportWorker(QThread):
         ext: str,
         duration: float
     ):
+        part_file = _partial_file_path(out_file)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", video_path,
@@ -2487,14 +2816,23 @@ class MediaExportWorker(QThread):
             *self._audio_codec_args(ext),
             "-t", f"{duration:.6f}",
             *self._container_mux_args(ext),
-            out_file,
+            part_file,
         ]
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _ass_timestamp(seconds: float) -> str:
@@ -2653,15 +2991,16 @@ class MediaExportWorker(QThread):
             tmp_dir,
             f"frame_{tag:05d}_{int(round(max(0.0, timestamp) * 1000)):09d}.png"
         )
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
+        if self._file_ready(path):
             return path
+        part_path = _partial_file_path(path)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-ss", f"{max(0.0, timestamp):.3f}",
             "-i", os.path.abspath(self.media_path),
             "-frames:v", "1",
             "-c:v", "png",
-            path,
+            part_path,
         ]
         try:
             subprocess.run(
@@ -2671,9 +3010,15 @@ class MediaExportWorker(QThread):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            os.replace(part_path, path)
         except (OSError, subprocess.CalledProcessError):
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
             return ""
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
+        if self._file_ready(path):
             return path
         return ""
 
@@ -2755,7 +3100,7 @@ class MediaExportWorker(QThread):
                 return max(0.0, float(item["start"]) + 0.04)
             return max(0.0, float(item["start"]))
 
-        def build_command(use_source: bool) -> list[str]:
+        def build_command(use_source: bool, output_path: str) -> list[str]:
             inputs: list[str] = []
             input_count = 0
             filter_parts: list[str] = []
@@ -2864,27 +3209,37 @@ class MediaExportWorker(QThread):
                 "-map", f"{audio_index}:a",
                 *self._video_codec_args(ext),
                 "-t", f"{duration:.6f}",
-                out_file,
+                output_path,
             ]
 
+        part_file = _partial_file_path(out_file)
         try:
-            subprocess.run(
-                build_command(real_video),
-                check=True,
-                cwd=tmp_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError:
-            if not real_video:
-                raise
-            subprocess.run(
-                build_command(False),
-                check=True,
-                cwd=tmp_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+            try:
+                subprocess.run(
+                    build_command(real_video, part_file),
+                    check=True,
+                    cwd=tmp_dir,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError:
+                if not real_video:
+                    raise
+                subprocess.run(
+                    build_command(False, part_file),
+                    check=True,
+                    cwd=tmp_dir,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     def _burn_filter_ass(
         self,
@@ -2954,6 +3309,7 @@ class MediaExportWorker(QThread):
             "-i", "anullsrc=r=44100:cl=stereo",
         ]
 
+        part_file = _partial_file_path(out_file)
         if artwork_path and os.path.isfile(artwork_path):
             cmd = [
                 "ffmpeg", "-y", "-v", "error",
@@ -2966,7 +3322,7 @@ class MediaExportWorker(QThread):
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
                 f"setsar=1,fps={fps:g},format=yuv420p",
                 *self._video_codec_args(ext),
-                out_file,
+                part_file,
             ]
         else:
             cmd = [
@@ -2978,16 +3334,25 @@ class MediaExportWorker(QThread):
                 "-t", f"{duration:.3f}",
                 "-vf", f"fps={fps:g},format=yuv420p",
                 *self._video_codec_args(ext),
-                out_file,
+                part_file,
             ]
 
-        subprocess.run(
-            cmd,
-            check=True,
-            cwd=tmp_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _write_concat_media_list(
@@ -3022,6 +3387,7 @@ class MediaExportWorker(QThread):
         ext: str,
         duration: float
     ):
+        part_file = _partial_file_path(out_file)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-f", "concat", "-safe", "0",
@@ -3034,14 +3400,23 @@ class MediaExportWorker(QThread):
             *self._audio_codec_args(ext),
             "-t", f"{duration:.6f}",
             *self._container_mux_args(ext),
-            out_file,
+            part_file,
         ]
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     def _concat_media_segments(
         self,
@@ -3056,39 +3431,50 @@ class MediaExportWorker(QThread):
             segment_paths, segment_durations, list_path
         )
 
+        part_file = _partial_file_path(out_file)
         copy_cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-f", "concat", "-safe", "0",
             "-i", list_path,
             "-c", "copy",
-            out_file,
+            part_file,
         ]
         try:
+            try:
+                subprocess.run(
+                    copy_cmd,
+                    check=True,
+                    cwd=tmp_dir,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                os.replace(part_file, out_file)
+                return
+            except subprocess.CalledProcessError:
+                pass
+
+            reencode_cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "concat", "-safe", "0",
+                "-i", list_path,
+                *self._video_codec_args(ext),
+                part_file,
+            ]
             subprocess.run(
-                copy_cmd,
+                reencode_cmd,
                 check=True,
                 cwd=tmp_dir,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-            return
-        except subprocess.CalledProcessError:
-            pass
-
-        reencode_cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "concat", "-safe", "0",
-            "-i", list_path,
-            *self._video_codec_args(ext),
-            out_file,
-        ]
-        subprocess.run(
-            reencode_cmd,
-            check=True,
-            cwd=tmp_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     def _extract_source_audio(
         self,
@@ -3096,6 +3482,14 @@ class MediaExportWorker(QThread):
         required: bool = True
     ) -> str:
         out_path = os.path.join(tmp_dir, "source_audio.wav")
+        if self._wav_ready(out_path):
+            return out_path
+        part_path = _partial_file_path(out_path)
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except OSError:
+            pass
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", self.media_path,
@@ -3104,8 +3498,15 @@ class MediaExportWorker(QThread):
             "-ac", "2",
             "-ar", "44100",
             "-c:a", "pcm_s16le",
-            out_path,
+            part_path,
         ]
+
+        def remove_part():
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
 
         stderr_file = tempfile.TemporaryFile()
         try:
@@ -3128,6 +3529,7 @@ class MediaExportWorker(QThread):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+                    remove_part()
                     return ""
                 time.sleep(0.1)
 
@@ -3136,6 +3538,7 @@ class MediaExportWorker(QThread):
                 detail = stderr_file.read().decode(
                     "utf-8", errors="ignore"
                 ).strip()
+                remove_part()
                 if "matches no streams" in detail or "does not contain any stream" in detail:
                     if not required:
                         return ""
@@ -3149,13 +3552,15 @@ class MediaExportWorker(QThread):
         finally:
             stderr_file.close()
 
-        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        if not os.path.isfile(part_path) or os.path.getsize(part_path) == 0:
+            remove_part()
             if not required:
                 return ""
             raise RuntimeError(
                 "The extracted source audio is empty. "
                 "Does this media file contain an audio track?"
             )
+        os.replace(part_path, out_path)
         return out_path
 
     @staticmethod
@@ -3307,27 +3712,47 @@ class MediaExportWorker(QThread):
                 f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1{final_label}"
             )
 
+        part_file = _partial_file_path(out_file)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             *inputs,
             "-filter_complex", ";".join(filter_parts),
             "-map", final_label,
             *codec_args,
-            out_file
+            part_file
         ]
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _write_silence_wav(path: str, duration_sec: float):
+        part_path = _partial_file_path(path)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-f", "lavfi",
             "-i", "anullsrc=r=44100:cl=stereo",
             "-t", f"{duration_sec:.3f}",
             "-c:a", "pcm_s16le",
-            path,
+            part_path,
         ]
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+            os.replace(part_path, path)
+        except Exception:
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _concat_wav_segments(
@@ -3341,15 +3766,25 @@ class MediaExportWorker(QThread):
             segment_paths, list_path
         )
 
+        part_file = _partial_file_path(out_file)
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-f", "concat",
             "-safe", "0",
             "-i", list_path,
             *codec_args,
-            out_file,
+            part_file,
         ]
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
 
 # --- Line Sequence Editor Dialog ---
