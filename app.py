@@ -25,7 +25,8 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
     QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
     QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
-    QProgressDialog, QDoubleSpinBox, QGroupBox, QStyleFactory
+    QProgressDialog, QDoubleSpinBox, QGroupBox, QStyleFactory,
+    QListWidget, QListWidgetItem, QRadioButton
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -64,7 +65,10 @@ ALL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 VIDEO_EXPORT_FORMATS = {"mp4", "mkv", "webm"}
 MIN_MEDIA_GAP_SEC = 0.02
-EXPORT_CACHE_VERSION = 1
+SPEED_ENGINE_RUBBERBAND = "rubberband"
+SPEED_ENGINE_ATEMPO = "atempo"
+SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
+EXPORT_CACHE_VERSION = 2
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
@@ -1853,7 +1857,103 @@ def atempo_filter(speed: float) -> str:
     return "," + ",".join(filters)
 
 
-def load_custom_sequences() -> dict[str, list[dict]]:
+_FFMPEG_FILTERS_CACHE: set[str] | None = None
+
+
+def _ffmpeg_filter_available(name: str) -> bool:
+    global _FFMPEG_FILTERS_CACHE
+    if _FFMPEG_FILTERS_CACHE is None:
+        filters: set[str] = set()
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-filters"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            for line in (result.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and "->" in parts[2]:
+                    filters.add(parts[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _FFMPEG_FILTERS_CACHE = filters
+    return name in _FFMPEG_FILTERS_CACHE
+
+
+def audio_speed_filter(
+    speed: float,
+    engine: str = SPEED_ENGINE_ATEMPO
+) -> str:
+    """Returns a comma-prefixed speed filter for export or preview."""
+    speed = min(4.0, max(0.25, float(speed)))
+    if abs(speed - 1.0) < 1e-6:
+        return ""
+    if (
+        engine == SPEED_ENGINE_RUBBERBAND
+        and _ffmpeg_filter_available("rubberband")
+    ):
+        return (
+            f",rubberband=tempo={speed:.6f}:pitch=1:"
+            "transients=crisp:detector=compound:phase=laminar:"
+            "window=standard:smoothing=off:formant=preserved:"
+            "pitchq=quality:channels=together"
+        )
+    return atempo_filter(speed)
+
+
+def default_speed_engine() -> str:
+    return (
+        SPEED_ENGINE_RUBBERBAND
+        if _ffmpeg_filter_available("rubberband")
+        else SPEED_ENGINE_ATEMPO
+    )
+
+
+def resolve_speed_engine(engine: str) -> str:
+    engine = str(engine or "").strip().lower()
+    if engine not in (SPEED_ENGINE_RUBBERBAND, SPEED_ENGINE_ATEMPO):
+        engine = default_speed_engine()
+    if (
+        engine == SPEED_ENGINE_RUBBERBAND
+        and not _ffmpeg_filter_available("rubberband")
+    ):
+        return SPEED_ENGINE_ATEMPO
+    return engine
+
+
+def load_speed_preview_speed() -> float:
+    try:
+        value = float(
+            _app_settings().value("export/speed_preview_speed", 0.5)
+        )
+    except (TypeError, ValueError):
+        value = 0.5
+    return min(4.0, max(0.25, value))
+
+
+def save_speed_preview_speed(speed: float):
+    try:
+        settings = _app_settings()
+        settings.setValue(
+            "export/speed_preview_speed",
+            float(min(4.0, max(0.25, speed)))
+        )
+        settings.sync()
+    except Exception:
+        pass
+
+
+def normalize_sequence_definition(value: dict) -> dict:
+    value = value if isinstance(value, dict) else {}
+    return {
+        "steps": normalize_sequence_steps(value.get("steps", [])),
+        "speed_engine": resolve_speed_engine(value.get("speed_engine", "")),
+    }
+
+
+def load_custom_sequences() -> dict[str, dict]:
     try:
         raw = _app_settings().value("sequences/custom", "")
     except Exception:
@@ -1870,19 +1970,19 @@ def load_custom_sequences() -> dict[str, list[dict]]:
     if not isinstance(data, dict):
         return {}
 
-    result: dict[str, list[dict]] = {}
-    for name, steps in data.items():
+    result: dict[str, dict] = {}
+    for name, value in data.items():
         clean_name = str(name).strip()
-        if clean_name:
-            result[clean_name] = normalize_sequence_steps(steps)
+        if clean_name and isinstance(value, dict):
+            result[clean_name] = normalize_sequence_definition(value)
     return result
 
 
-def save_custom_sequences(sequences: dict[str, list[dict]]):
+def save_custom_sequences(sequences: dict[str, dict]):
     payload = {
-        str(name).strip(): normalize_sequence_steps(steps)
-        for name, steps in sequences.items()
-        if str(name).strip()
+        str(name).strip(): normalize_sequence_definition(value)
+        for name, value in sequences.items()
+        if str(name).strip() and isinstance(value, dict)
     }
     settings = _app_settings()
     settings.setValue("sequences/custom", json.dumps(payload, ensure_ascii=False))
@@ -2135,6 +2235,7 @@ class MediaExportWorker(QThread):
         self.target_path = target_path
         self._cancelled = False
         self._job_dir = ""
+        self._speed_engine = SPEED_ENGINE_ATEMPO
 
     def cancel(self):
         self._cancelled = True
@@ -2220,6 +2321,10 @@ class MediaExportWorker(QThread):
         tts_config = self.options.get("tts_config") or tts_settings_snapshot()
         burn_subtitles = bool(self.options.get("burn_subtitles", True))
         use_ass_styling = bool(self.options.get("use_ass_styling", True))
+        speed_engine = resolve_speed_engine(
+            self.options.get("speed_engine", SPEED_ENGINE_ATEMPO)
+        )
+        self._speed_engine = speed_engine
 
         needs_orig = sequence_has_type(sequence, SEQUENCE_ORIGINAL)
         needs_trans = sequence_has_type(sequence, SEQUENCE_TRANSLATION)
@@ -2317,6 +2422,7 @@ class MediaExportWorker(QThread):
                 "tts_config": tts_config,
                 "burn_subtitles": burn_subtitles,
                 "use_ass_styling": use_ass_styling,
+                "speed_engine": speed_engine,
             },
         }
         try:
@@ -3942,7 +4048,7 @@ class MediaExportWorker(QThread):
                     f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
                     "aresample=44100,aformat=channel_layouts=stereo,"
                     "asetpts=PTS-STARTPTS"
-                    f"{atempo_filter(speed)},"
+                    f"{audio_speed_filter(speed, self._speed_engine)},"
                     "apad,"
                     f"atrim=duration={duration_sec:.6f},"
                     f"asetpts=PTS-STARTPTS{lbl}"
@@ -3956,7 +4062,7 @@ class MediaExportWorker(QThread):
                     f"[{tts_idx}:a]aresample=44100,"
                     "aformat=channel_layouts=stereo,"
                     "asetpts=PTS-STARTPTS"
-                    f"{atempo_filter(speed)},"
+                    f"{audio_speed_filter(speed, self._speed_engine)},"
                     "apad,"
                     f"atrim=duration={duration_sec:.6f},"
                     f"asetpts=PTS-STARTPTS{lbl}"
@@ -4058,11 +4164,32 @@ class LineSequenceDialog(QDialog):
         ("Silence", SEQUENCE_SILENCE),
     ]
 
-    def __init__(self, steps: list[dict], saved_name: str = "", parent=None):
+    def __init__(
+        self,
+        steps: list[dict],
+        saved_name: str = "",
+        parent=None,
+        subtitles: list[dict] | None = None,
+        media_path: str = "",
+        duration_sec: float = 0.0,
+        translation_locale: str = "",
+        tts_voice: str = "",
+        tts_config: dict | None = None,
+        selected_line_index: int = -1,
+        speed_engine: str = ""
+    ):
         super().__init__(parent)
         self.setWindowTitle("Edit Line Sequence")
-        self.resize(640, 460)
+        self.resize(680, 560)
         self._saved_name = saved_name.strip()
+        self._subtitles = list(subtitles or [])
+        self._media_path = media_path or ""
+        self._duration_sec = float(duration_sec or 0.0)
+        self._translation_locale = translation_locale
+        self._tts_voice = tts_voice
+        self._tts_config = dict(tts_config or {})
+        self._selected_line_index = int(selected_line_index)
+        self._rubberband_available = _ffmpeg_filter_available("rubberband")
 
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
@@ -4113,6 +4240,39 @@ class LineSequenceDialog(QDialog):
         )
         layout.addWidget(self.summary_label)
 
+        speed_group = QGroupBox("Speed Quality")
+        speed_group_layout = QHBoxLayout(speed_group)
+        speed_options = QWidget()
+        speed_options_layout = QVBoxLayout(speed_options)
+        speed_options_layout.setContentsMargins(0, 0, 0, 0)
+        speed_options_layout.setSpacing(2)
+        self.radio_speed_rubberband = QRadioButton(
+            "High quality (Rubberband)"
+        )
+        self.radio_speed_atempo = QRadioButton("Fast (atempo)")
+        self.radio_speed_rubberband.setToolTip(
+            "FFmpeg Rubberband time-stretch. Slower, usually better quality "
+            "for large speed changes."
+        )
+        self.radio_speed_atempo.setToolTip(
+            "FFmpeg atempo. Faster processing, best for subtle speed changes."
+        )
+        if not self._rubberband_available:
+            self.radio_speed_rubberband.setEnabled(False)
+            self.radio_speed_rubberband.setToolTip(
+                "Rubberband filter is not available in this FFmpeg build."
+            )
+        speed_options_layout.addWidget(self.radio_speed_rubberband)
+        speed_options_layout.addWidget(self.radio_speed_atempo)
+        speed_group_layout.addWidget(speed_options, 1)
+        self.btn_test_speed = QPushButton("Test...")
+        self.btn_test_speed.setToolTip(
+            "Preview Rubberband and atempo at any playback speed."
+        )
+        speed_group_layout.addWidget(self.btn_test_speed)
+        layout.addWidget(speed_group)
+        self._apply_speed_engine_selection(speed_engine)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -4127,9 +4287,43 @@ class LineSequenceDialog(QDialog):
         self.btn_preset.clicked.connect(self._load_preset)
         self.btn_save.clicked.connect(self._save_as)
         self.btn_delete.clicked.connect(self._delete_saved)
+        self.btn_test_speed.clicked.connect(self._open_speed_preview)
 
         self._populate(normalize_sequence_steps(steps))
         self._update_name_label()
+
+    def _selected_speed_engine(self) -> str:
+        if (
+            self.radio_speed_rubberband.isChecked()
+            and self._rubberband_available
+        ):
+            return SPEED_ENGINE_RUBBERBAND
+        return SPEED_ENGINE_ATEMPO
+
+    def _apply_speed_engine_selection(self, engine: str):
+        use_rubberband = resolve_speed_engine(engine) == SPEED_ENGINE_RUBBERBAND
+        self.radio_speed_rubberband.setChecked(use_rubberband)
+        self.radio_speed_atempo.setChecked(not use_rubberband)
+
+    def _set_speed_engine_from_preview(self, engine: str):
+        self._apply_speed_engine_selection(engine)
+
+    def _open_speed_preview(self):
+        dlg = AudioSpeedPreviewDialog(
+            subtitles=self._subtitles,
+            media_path=self._media_path,
+            duration_sec=self._duration_sec,
+            translation_locale=self._translation_locale,
+            tts_voice=self._tts_voice,
+            tts_config=self._tts_config,
+            initial_line=self._selected_line_index,
+            initial_speed=load_speed_preview_speed(),
+            initial_engine=self._selected_speed_engine(),
+            rubberband_available=self._rubberband_available,
+            on_engine_changed=self._set_speed_engine_from_preview,
+            parent=self,
+        )
+        dlg.exec()
 
     def _update_name_label(self):
         if self._saved_name:
@@ -4267,6 +4461,7 @@ class LineSequenceDialog(QDialog):
                 self._saved_name = ""
                 self._update_name_label()
                 self._populate(normalize_sequence_steps(preset_steps))
+                self._apply_speed_engine_selection(default_speed_engine())
                 break
 
     def _save_as(self):
@@ -4297,7 +4492,10 @@ class LineSequenceDialog(QDialog):
             if confirm != QMessageBox.StandardButton.Yes:
                 return
 
-        sequences[name] = steps
+        sequences[name] = {
+            "steps": steps,
+            "speed_engine": self._selected_speed_engine(),
+        }
         save_custom_sequences(sequences)
         self._saved_name = name
         self._update_name_label()
@@ -4323,6 +4521,9 @@ class LineSequenceDialog(QDialog):
     def get_sequence(self) -> list[dict]:
         return self._collect_steps()
 
+    def get_speed_engine(self) -> str:
+        return self._selected_speed_engine()
+
     def get_saved_name(self) -> str:
         return self._saved_name
 
@@ -4335,7 +4536,10 @@ class LineSequenceDialog(QDialog):
             return
         if self._saved_name:
             sequences = load_custom_sequences()
-            sequences[self._saved_name] = steps
+            sequences[self._saved_name] = {
+                "steps": steps,
+                "speed_engine": self._selected_speed_engine(),
+            }
             save_custom_sequences(sequences)
         super().accept()
 
@@ -4359,6 +4563,10 @@ class ExportMediaClipsDialog(QDialog):
         translation_locale: str = "",
         media_is_video: bool = False,
         tiny_gap_provider=None,
+        subtitles: list[dict] | None = None,
+        media_path: str = "",
+        duration_sec: float = 0.0,
+        selected_line_index: int = -1,
         parent=None
     ):
         super().__init__(parent)
@@ -4367,6 +4575,10 @@ class ExportMediaClipsDialog(QDialog):
         self._line_count = line_count
         self._translation_locale = translation_locale
         self._tiny_gap_provider = tiny_gap_provider
+        self._subtitles = list(subtitles or [])
+        self._media_path = media_path or ""
+        self._duration_sec = float(duration_sec or 0.0)
+        self._selected_line_index = int(selected_line_index)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -4393,6 +4605,10 @@ class ExportMediaClipsDialog(QDialog):
         )
 
         self.combo_sequence = QComboBox()
+        self.combo_sequence.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.combo_sequence.setMinimumContentsLength(24)
         self._reload_sequence_combo()
 
         self.combo_voice = QComboBox()
@@ -4560,19 +4776,22 @@ class ExportMediaClipsDialog(QDialog):
 
     @staticmethod
     def _sequence_items() -> list[dict]:
+        builtin_engine = default_speed_engine()
         items = [
             {
                 "label": label,
                 "steps": normalize_sequence_steps(steps),
+                "speed_engine": builtin_engine,
                 "custom": False,
                 "name": "",
             }
             for label, steps in BUILTIN_SEQUENCES
         ]
-        for name, steps in load_custom_sequences().items():
+        for name, definition in load_custom_sequences().items():
             items.append({
                 "label": f"{name} (custom)",
-                "steps": normalize_sequence_steps(steps),
+                "steps": definition["steps"],
+                "speed_engine": definition["speed_engine"],
                 "custom": True,
                 "name": name,
             })
@@ -4592,11 +4811,15 @@ class ExportMediaClipsDialog(QDialog):
     def _reload_sequence_combo(
         self,
         select_name: str = "",
-        transient_steps: list[dict] | None = None,
+        transient_definition: dict | None = None,
         select_key: tuple[str, str] | None = None
     ):
         current = self.combo_sequence.currentData()
-        if select_key is None and not select_name and transient_steps is None:
+        if (
+            select_key is None
+            and not select_name
+            and transient_definition is None
+        ):
             select_key = self._sequence_selection_key(current)
 
         self.combo_sequence.blockSignals(True)
@@ -4605,10 +4828,12 @@ class ExportMediaClipsDialog(QDialog):
             self.combo_sequence.addItem(item["label"], item)
 
         target_index = 0
-        if transient_steps is not None:
+        if transient_definition is not None:
+            definition = normalize_sequence_definition(transient_definition)
             transient = {
                 "label": "Custom Sequence (unsaved)",
-                "steps": normalize_sequence_steps(transient_steps),
+                "steps": definition["steps"],
+                "speed_engine": definition["speed_engine"],
                 "custom": True,
                 "name": "",
             }
@@ -4626,27 +4851,46 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_sequence.setCurrentIndex(target_index)
         self.combo_sequence.blockSignals(False)
 
-    def _current_sequence(self) -> list[dict]:
+    def _current_sequence_data(self) -> dict:
         data = self.combo_sequence.currentData()
-        if isinstance(data, dict):
-            return normalize_sequence_steps(data.get("steps", []))
-        return normalize_sequence_steps(data or [])
+        return data if isinstance(data, dict) else {}
+
+    def _current_sequence(self) -> list[dict]:
+        return normalize_sequence_steps(
+            self._current_sequence_data().get("steps", [])
+        )
+
+    def _current_sequence_engine(self) -> str:
+        return resolve_speed_engine(
+            self._current_sequence_data().get("speed_engine", "")
+        )
 
     def _edit_sequence(self):
-        data = self.combo_sequence.currentData()
-        if isinstance(data, dict):
-            steps = normalize_sequence_steps(data.get("steps", []))
-            saved_name = str(data.get("name") or "") if data.get("custom") else ""
-        else:
-            steps = normalize_sequence_steps(data or [])
-            saved_name = ""
+        data = self._current_sequence_data()
+        steps = normalize_sequence_steps(data.get("steps", []))
+        saved_name = str(data.get("name") or "") if data.get("custom") else ""
+        speed_engine = resolve_speed_engine(data.get("speed_engine", ""))
 
         previous_key = self._sequence_selection_key(data)
         previous_transient = (
-            steps if previous_key == ("transient", "") else None
+            {"steps": steps, "speed_engine": speed_engine}
+            if previous_key == ("transient", "")
+            else None
         )
 
-        dlg = LineSequenceDialog(steps, saved_name, self)
+        dlg = LineSequenceDialog(
+            steps,
+            saved_name,
+            self,
+            subtitles=self._subtitles,
+            media_path=self._media_path,
+            duration_sec=self._duration_sec,
+            translation_locale=self._translation_locale,
+            tts_voice=str(self.combo_voice.currentData() or ""),
+            tts_config=tts_settings_snapshot(),
+            selected_line_index=self._selected_line_index,
+            speed_engine=speed_engine,
+        )
         result = dlg.exec()
 
         if result == QDialog.DialogCode.Accepted:
@@ -4655,7 +4899,10 @@ class ExportMediaClipsDialog(QDialog):
                 self._reload_sequence_combo(select_name=saved_name)
             else:
                 self._reload_sequence_combo(
-                    transient_steps=dlg.get_sequence()
+                    transient_definition={
+                        "steps": dlg.get_sequence(),
+                        "speed_engine": dlg.get_speed_engine(),
+                    }
                 )
         else:
             # Save As and Delete Saved persist immediately. Refresh here so
@@ -4663,7 +4910,7 @@ class ExportMediaClipsDialog(QDialog):
             # restoring the selection that was active before opening it.
             if previous_transient is not None:
                 self._reload_sequence_combo(
-                    transient_steps=previous_transient
+                    transient_definition=previous_transient
                 )
             else:
                 self._reload_sequence_combo(select_key=previous_key)
@@ -4889,7 +5136,710 @@ class ExportMediaClipsDialog(QDialog):
             "tts_config": tts_settings_snapshot(),
             "burn_subtitles": self.chk_burn_subtitles.isChecked(),
             "use_ass_styling": self.chk_use_ass.isChecked(),
+            "speed_engine": self._current_sequence_engine(),
         }
+
+
+# --- Audio Speed Preview ---
+
+class SpeedPreviewWorker(QThread):
+    preview_ready = pyqtSignal(str)
+    preview_failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        source_type: str,
+        speed: float,
+        engine: str,
+        media_path: str = "",
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        text: str = "",
+        locale_code: str = "",
+        voice_id: str = "",
+        tts_config: dict | None = None,
+        parent=None
+    ):
+        super().__init__(parent)
+        self.source_type = source_type
+        self.speed = min(4.0, max(0.25, float(speed)))
+        self.engine = engine
+        self.media_path = media_path
+        self.start_sec = max(0.0, float(start_sec))
+        self.end_sec = max(self.start_sec, float(end_sec))
+        self.text = text
+        self.locale_code = locale_code
+        self.voice_id = voice_id
+        self.tts_config = dict(tts_config or {})
+        self._cancelled = False
+        self.preview_dir = ""
+        self.preview_path = ""
+
+    def cancel(self):
+        self._cancelled = True
+
+    @staticmethod
+    def _wav_duration(path: str) -> float:
+        try:
+            with wave.open(path, "rb") as handle:
+                rate = handle.getframerate()
+                if rate <= 0:
+                    return 0.0
+                return handle.getnframes() / float(rate)
+        except (OSError, wave.Error):
+            return 0.0
+
+    def run(self):
+        tmp_dir = tempfile.mkdtemp(prefix="speed_preview_")
+        try:
+            out_path = os.path.join(tmp_dir, "preview.wav")
+            if self.source_type == "tts":
+                if not str(self.text).strip():
+                    raise RuntimeError(
+                        "Select a line with translation text."
+                    )
+                raw_path = os.path.join(tmp_dir, "tts_raw.wav")
+                OfflineTTSEngine.synthesize_to_wav(
+                    text=self.text,
+                    out_wav_path=raw_path,
+                    locale_code=self.locale_code,
+                    voice_id=self.voice_id,
+                    config=self.tts_config,
+                    normalize=False,
+                )
+                if self._cancelled:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return
+                source_path = raw_path
+                start = 0.0
+                src_duration = self._wav_duration(raw_path)
+            else:
+                if not self.media_path or not os.path.isfile(self.media_path):
+                    raise RuntimeError(
+                        "Load a media file to preview original audio."
+                    )
+                source_path = self.media_path
+                start = self.start_sec
+                src_duration = self.end_sec - self.start_sec
+
+            src_duration = min(
+                max(src_duration, 0.05),
+                SPEED_PREVIEW_MAX_SOURCE_SEC,
+            )
+            out_duration = src_duration / self.speed
+            filters = ["aresample=44100", "aformat=channel_layouts=stereo"]
+            speed_filter = audio_speed_filter(self.speed, self.engine)
+            if speed_filter:
+                filters.append(speed_filter.lstrip(","))
+            filters.extend([
+                "apad",
+                f"atrim=duration={out_duration:.6f}",
+                "asetpts=PTS-STARTPTS",
+            ])
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{start:.3f}",
+                "-t", f"{src_duration:.3f}",
+                "-i", os.path.abspath(source_path),
+                "-vn",
+                "-af", ",".join(filters),
+                "-c:a", "pcm_s16le",
+                out_path,
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+            )
+            if self._cancelled:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return
+            if result.returncode != 0:
+                detail = (result.stderr or "").strip()[-1500:]
+                raise RuntimeError(
+                    "Could not render speed preview."
+                    + (f"\n\n{detail}" if detail else "")
+                )
+            if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+                raise RuntimeError("The speed preview audio is empty.")
+            self.preview_dir = tmp_dir
+            self.preview_path = out_path
+            self.preview_ready.emit(out_path)
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if not self._cancelled:
+                self.preview_failed.emit(str(exc))
+
+
+class AudioSpeedPreviewDialog(QDialog):
+    def __init__(
+        self,
+        subtitles: list[dict],
+        media_path: str,
+        duration_sec: float,
+        translation_locale: str,
+        tts_voice: str,
+        tts_config: dict,
+        initial_line: int,
+        initial_speed: float,
+        initial_engine: str,
+        rubberband_available: bool,
+        on_engine_changed=None,
+        parent=None
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Audio Speed Preview")
+        self.resize(660, 640)
+        self._subtitles = list(subtitles or [])
+        self._media_path = media_path or ""
+        self._duration_sec = float(duration_sec or 0.0)
+        self._translation_locale = translation_locale
+        self._tts_voice = tts_voice
+        self._tts_config = dict(tts_config or {})
+        self._rubberband_available = bool(rubberband_available)
+        self._on_engine_changed = on_engine_changed
+        self._closing = False
+        self._preview_worker: SpeedPreviewWorker | None = None
+        self._preview_workers: set[SpeedPreviewWorker] = set()
+        self._preview_generation = 0
+        self._preview_dir = ""
+        self._preview_path = ""
+        self._preview_key = None
+        self._pending_key = None
+        self._preview_description = ""
+
+        self._has_media = bool(
+            self._media_path and os.path.isfile(self._media_path)
+        )
+        self._has_any_translation = any(
+            str(sub.get("translation", "")).strip()
+            for sub in self._subtitles
+        )
+
+        self._player = QMediaPlayer(self)
+        self._audio = QAudioOutput(self)
+        self._player.setAudioOutput(self._audio)
+        self._player.mediaStatusChanged.connect(
+            self._on_media_status_changed
+        )
+        self._player.errorOccurred.connect(self._on_player_error)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        source_group = QGroupBox("Sample")
+        source_layout = QHBoxLayout(source_group)
+        self.radio_original = QRadioButton("Original media")
+        self.radio_tts = QRadioButton("Translation TTS")
+        source_layout.addWidget(self.radio_original)
+        source_layout.addWidget(self.radio_tts)
+        source_layout.addStretch()
+        layout.addWidget(source_group)
+
+        self.radio_original.setEnabled(self._has_media)
+        self.radio_tts.setEnabled(self._has_any_translation)
+        if self._has_media:
+            self.radio_original.setChecked(True)
+        elif self._has_any_translation:
+            self.radio_tts.setChecked(True)
+        else:
+            self.radio_original.setChecked(True)
+
+        line_group = QGroupBox("Line")
+        line_layout = QVBoxLayout(line_group)
+        self.edit_filter = QLineEdit()
+        self.edit_filter.setPlaceholderText("Filter lines...")
+        line_layout.addWidget(self.edit_filter)
+
+        self.list_lines = QListWidget()
+        self.list_lines.setMinimumHeight(170)
+        line_layout.addWidget(self.list_lines, 1)
+
+        self.lbl_line_details = QLabel("")
+        self.lbl_line_details.setWordWrap(True)
+        self.lbl_line_details.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        line_layout.addWidget(self.lbl_line_details)
+
+        for idx, sub in enumerate(self._subtitles):
+            start = float(sub.get("start", 0.0) or 0.0)
+            text = re.sub(r"\s+", " ", str(sub.get("text", ""))).strip()
+            snippet = text[:90] + ("…" if len(text) > 90 else "")
+            label = f"{idx + 1}. {format_display_time(start)}  {snippet}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            translation = re.sub(
+                r"\s+", " ", str(sub.get("translation", ""))
+            ).strip()
+            if translation:
+                item.setToolTip(translation)
+            self.list_lines.addItem(item)
+
+        if self._subtitles:
+            target = (
+                initial_line
+                if 0 <= initial_line < len(self._subtitles)
+                else 0
+            )
+            self.list_lines.setCurrentRow(target)
+
+        layout.addWidget(line_group, 1)
+
+        settings_group = QGroupBox("Preview Settings")
+        settings_layout = QVBoxLayout(settings_group)
+        settings_layout.setSpacing(8)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Speed:"))
+        self.spin_speed = QDoubleSpinBox()
+        self.spin_speed.setRange(0.25, 4.0)
+        self.spin_speed.setDecimals(2)
+        self.spin_speed.setSingleStep(0.05)
+        self.spin_speed.setSuffix("x")
+        self.spin_speed.setValue(
+            min(4.0, max(0.25, float(initial_speed)))
+        )
+        speed_row.addWidget(self.spin_speed)
+        for label, value in (("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)):
+            quick_btn = QPushButton(label)
+            quick_btn.setFixedWidth(46)
+            quick_btn.clicked.connect(
+                lambda _checked=False, v=value: self.spin_speed.setValue(v)
+            )
+            speed_row.addWidget(quick_btn)
+        speed_row.addStretch()
+        settings_layout.addLayout(speed_row)
+
+        self.radio_rubberband = QRadioButton(
+            "High quality (Rubberband)"
+        )
+        self.radio_atempo = QRadioButton("Fast (atempo)")
+        if not self._rubberband_available:
+            self.radio_rubberband.setEnabled(False)
+            self.radio_rubberband.setToolTip(
+                "Rubberband filter is not available in this FFmpeg build."
+            )
+        use_rubberband = (
+            initial_engine == SPEED_ENGINE_RUBBERBAND
+            and self._rubberband_available
+        )
+        self.radio_rubberband.setChecked(use_rubberband)
+        self.radio_atempo.setChecked(not use_rubberband)
+        settings_layout.addWidget(self.radio_rubberband)
+        settings_layout.addWidget(self.radio_atempo)
+
+        playback_row = QHBoxLayout()
+        self.btn_play = QPushButton("▶ Play")
+        self.btn_stop = QPushButton("■ Stop")
+        self.chk_loop = QCheckBox("Loop")
+        playback_row.addWidget(self.btn_play)
+        playback_row.addWidget(self.btn_stop)
+        playback_row.addWidget(self.chk_loop)
+        playback_row.addStretch()
+        settings_layout.addLayout(playback_row)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet(
+            f"color: {get_theme_colors()['muted_text']}; font-size: 12px;"
+        )
+        settings_layout.addWidget(self.lbl_status)
+        layout.addWidget(settings_group)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Close
+        )
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.edit_filter.textChanged.connect(self._filter_lines)
+        self.list_lines.itemSelectionChanged.connect(
+            self._on_line_selection_changed
+        )
+        self.radio_original.toggled.connect(self._on_source_toggled)
+        self.radio_tts.toggled.connect(self._on_source_toggled)
+        self.spin_speed.valueChanged.connect(self._on_speed_changed)
+        self.radio_rubberband.toggled.connect(self._on_engine_toggled)
+        self.radio_atempo.toggled.connect(self._on_engine_toggled)
+        self.btn_play.clicked.connect(self._start_preview)
+        self.btn_stop.clicked.connect(self._stop_preview)
+
+        self._update_line_details()
+        self._update_controls_status(reset_status=True)
+
+    def _source_type(self) -> str:
+        return "original" if self.radio_original.isChecked() else "tts"
+
+    def _selected_engine(self) -> str:
+        if (
+            self.radio_rubberband.isChecked()
+            and self._rubberband_available
+        ):
+            return SPEED_ENGINE_RUBBERBAND
+        return SPEED_ENGINE_ATEMPO
+
+    def _selected_line_index(self) -> int:
+        item = self.list_lines.currentItem()
+        if item is None:
+            return -1
+        value = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+
+    def _selected_subtitle(self) -> dict | None:
+        idx = self._selected_line_index()
+        if 0 <= idx < len(self._subtitles):
+            return self._subtitles[idx]
+        return None
+
+    def _filter_lines(self, text: str):
+        needle = str(text or "").strip().lower()
+        for idx, item in enumerate(self._iter_line_items()):
+            if not needle:
+                item.setHidden(False)
+                continue
+            sub = self._subtitles[idx] if idx < len(self._subtitles) else {}
+            haystack = " ".join((
+                str(idx + 1),
+                format_display_time(float(sub.get("start", 0.0) or 0.0)),
+                str(sub.get("text", "")),
+                str(sub.get("translation", "")),
+            )).lower()
+            item.setHidden(needle not in haystack)
+
+    def _iter_line_items(self):
+        for row in range(self.list_lines.count()):
+            yield self.list_lines.item(row)
+
+    def _on_line_selection_changed(self):
+        self._invalidate_preview()
+        self._update_line_details()
+        self._update_controls_status(reset_status=True)
+
+    def _update_line_details(self):
+        if not self._subtitles:
+            self.lbl_line_details.setText(
+                "No subtitle lines loaded. Original preview uses the first "
+                "few seconds of the loaded media."
+            )
+            return
+        sub = self._selected_subtitle()
+        if sub is None:
+            self.lbl_line_details.setText("No line selected.")
+            return
+        original = re.sub(r"\s+", " ", str(sub.get("text", ""))).strip()
+        translation = re.sub(
+            r"\s+", " ", str(sub.get("translation", ""))
+        ).strip()
+        parts = []
+        if original:
+            parts.append(f"Original: {original}")
+        if translation:
+            parts.append(f"Translation: {translation}")
+        self.lbl_line_details.setText(
+            "\n".join(parts) if parts else "(empty line)"
+        )
+
+    def _preview_validation_error(self) -> str:
+        if self._source_type() == "original":
+            if not self._has_media:
+                return "Load a media file to preview original audio."
+            if self._subtitles and self._selected_line_index() < 0:
+                return "Select a subtitle line to preview."
+            return ""
+        if not self._has_any_translation:
+            return "No translations are available to preview."
+        sub = self._selected_subtitle()
+        if sub is None:
+            return "Select a subtitle line with translation text."
+        if not str(sub.get("translation", "")).strip():
+            return "The selected line has no translation text."
+        return ""
+
+    def _update_controls_status(
+        self,
+        reset_status: bool = True,
+        status_text: str = ""
+    ):
+        error = self._preview_validation_error()
+        worker_running = (
+            self._preview_worker is not None
+            and self._preview_worker.isRunning()
+        )
+        if error:
+            self.btn_play.setEnabled(False)
+            if reset_status:
+                self.lbl_status.setText(error)
+        elif worker_running:
+            self.btn_play.setEnabled(False)
+        else:
+            self.btn_play.setEnabled(True)
+            if reset_status:
+                self.lbl_status.setText(status_text or "Ready.")
+
+    def _invalidate_preview(self, reset_status: bool = True):
+        self._preview_generation += 1
+        self._player.stop()
+        worker = self._preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+        self._preview_worker = None
+        self._pending_key = None
+        self._clear_preview_file()
+        self._preview_key = None
+        if reset_status:
+            self._update_controls_status(reset_status=True)
+
+    def _clear_preview_file(self):
+        directory = self._preview_dir
+        self._preview_dir = ""
+        self._preview_path = ""
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def _on_source_toggled(self, checked: bool):
+        if not checked:
+            return
+        self._invalidate_preview()
+        self._update_line_details()
+        self._update_controls_status(reset_status=True)
+
+    def _on_speed_changed(self, value: float):
+        save_speed_preview_speed(value)
+        self._invalidate_preview()
+
+    def _on_engine_toggled(self, checked: bool):
+        if not checked:
+            return
+        engine = self._selected_engine()
+        if self._on_engine_changed is not None:
+            self._on_engine_changed(engine)
+        self._invalidate_preview()
+
+    def _describe_preview(
+        self,
+        source: str,
+        line_idx: int,
+        engine: str,
+        speed: float
+    ) -> str:
+        engine_label = (
+            "Rubberband" if engine == SPEED_ENGINE_RUBBERBAND else "atempo"
+        )
+        source_label = (
+            "Original media" if source == "original" else "Translation TTS"
+        )
+        line_label = (
+            f"Line {line_idx + 1}" if line_idx >= 0 else "Media start"
+        )
+        return (
+            f"{engine_label} · {speed:.2f}x · {line_label} · {source_label}"
+        )
+
+    def _start_preview(self):
+        if (
+            self._preview_worker is not None
+            and self._preview_worker.isRunning()
+        ):
+            return
+        error = self._preview_validation_error()
+        if error:
+            self.lbl_status.setText(error)
+            self.btn_play.setEnabled(False)
+            return
+
+        source = self._source_type()
+        line_idx = self._selected_line_index()
+        speed = float(self.spin_speed.value())
+        engine = self._selected_engine()
+        sub = self._selected_subtitle()
+
+        if source == "original":
+            if sub is not None:
+                start = max(0.0, float(sub.get("start", 0.0) or 0.0))
+                end = max(start, float(sub.get("end", start) or start))
+                if self._duration_sec > 0:
+                    end = min(end, self._duration_sec)
+                    start = min(
+                        start,
+                        max(0.0, self._duration_sec - 0.05)
+                    )
+                if end <= start:
+                    remaining = (
+                        self._duration_sec - start
+                        if self._duration_sec > 0
+                        else SPEED_PREVIEW_MAX_SOURCE_SEC
+                    )
+                    end = start + min(
+                        SPEED_PREVIEW_MAX_SOURCE_SEC,
+                        max(0.05, remaining)
+                    )
+            else:
+                start = 0.0
+                end = SPEED_PREVIEW_MAX_SOURCE_SEC
+                if self._duration_sec > 0:
+                    end = min(end, self._duration_sec)
+            preview_text = ""
+        else:
+            start = 0.0
+            end = 0.0
+            preview_text = (
+                str(sub.get("translation", "")).strip()
+                if sub is not None else ""
+            )
+
+        key = (
+            source,
+            line_idx,
+            round(speed, 4),
+            engine,
+            round(start, 4),
+            round(end, 4),
+            preview_text,
+            self._translation_locale,
+            self._tts_voice,
+            json.dumps(
+                self._tts_config, sort_keys=True, default=str
+            ),
+        )
+        if (
+            key == self._preview_key
+            and self._preview_path
+            and os.path.isfile(self._preview_path)
+        ):
+            self._play_current_preview()
+            return
+
+        self._invalidate_preview(reset_status=False)
+        self._pending_key = key
+        worker = SpeedPreviewWorker(
+            source_type=source,
+            speed=speed,
+            engine=engine,
+            media_path=self._media_path,
+            start_sec=start,
+            end_sec=end,
+            text=preview_text,
+            locale_code=self._translation_locale,
+            voice_id=self._tts_voice,
+            tts_config=self._tts_config,
+            parent=self,
+        )
+        self._preview_worker = worker
+        self._preview_workers.add(worker)
+        generation = self._preview_generation
+        worker.preview_ready.connect(
+            lambda path, g=generation, w=worker: self._on_preview_ready(
+                g, w, path
+            )
+        )
+        worker.preview_failed.connect(
+            lambda message, g=generation: self._on_preview_failed(
+                g, message
+            )
+        )
+        worker.finished.connect(
+            lambda w=worker: self._on_preview_worker_finished(w)
+        )
+        self._preview_description = self._describe_preview(
+            source, line_idx, engine, speed
+        )
+        self.btn_play.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.lbl_status.setText("Preparing preview...")
+        worker.start()
+
+    def _on_preview_ready(
+        self,
+        generation: int,
+        worker: SpeedPreviewWorker,
+        path: str
+    ):
+        if (
+            generation != self._preview_generation
+            or self._preview_worker is not worker
+        ):
+            if worker.preview_dir:
+                shutil.rmtree(worker.preview_dir, ignore_errors=True)
+            return
+        self._preview_key = self._pending_key
+        self._preview_path = path
+        self._preview_dir = worker.preview_dir
+        self._play_current_preview()
+
+    def _play_current_preview(self):
+        if not self._preview_path or not os.path.isfile(self._preview_path):
+            self.lbl_status.setText("Preview file is missing.")
+            return
+        self._player.stop()
+        self._player.setSource(QUrl.fromLocalFile(self._preview_path))
+        self._player.play()
+        self.btn_play.setEnabled(True)
+        self.btn_stop.setEnabled(True)
+        self.lbl_status.setText(
+            f"Playing {self._preview_description}"
+        )
+
+    def _on_preview_failed(self, generation: int, message: str):
+        if generation != self._preview_generation:
+            return
+        self.lbl_status.setText(message)
+        self.btn_play.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+
+    def _on_preview_worker_finished(self, worker: SpeedPreviewWorker):
+        self._preview_workers.discard(worker)
+        if self._preview_worker is worker:
+            self._preview_worker = None
+        worker.deleteLater()
+        if not self._closing:
+            self._update_controls_status(reset_status=False)
+
+    def _on_media_status_changed(self, status):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if self.chk_loop.isChecked():
+                self._player.setPosition(0)
+                self._player.play()
+            else:
+                self.lbl_status.setText("Preview finished.")
+
+    def _on_player_error(self, _error, message: str):
+        if message and not self._closing:
+            self.lbl_status.setText(f"Playback error: {message}")
+
+    def _stop_preview(self):
+        self._preview_generation += 1
+        self._player.stop()
+        worker = self._preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+        self._preview_worker = None
+        self._pending_key = None
+        self.btn_stop.setEnabled(False)
+        self.lbl_status.setText("Preview stopped.")
+        self._update_controls_status(reset_status=False)
+
+    def done(self, result):
+        self._closing = True
+        self._preview_generation += 1
+        self._player.stop()
+        worker = self._preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+        for active_worker in list(self._preview_workers):
+            active_worker.cancel()
+        for active_worker in list(self._preview_workers):
+            try:
+                active_worker.wait(30000)
+            except Exception:
+                pass
+        self._preview_workers.clear()
+        self._preview_worker = None
+        self._clear_preview_file()
+        super().done(result)
 
 
 # --- TTS Settings & Preview ---
@@ -11285,12 +12235,22 @@ class SubtitleEditor(QMainWindow):
             self.media_path
             and os.path.splitext(self.media_path)[1].lower() in VIDEO_EXTENSIONS
         )
+        selected_line_index = self._active_row
+        if not (0 <= selected_line_index < len(self.subtitles)):
+            row = self.table.currentRow()
+            selected_line_index = (
+                row if 0 <= row < len(self.subtitles) else -1
+            )
         dlg = ExportMediaClipsDialog(
             line_count=len(self.subtitles),
             has_translations=has_translations,
             translation_locale=self.translation_locale,
             media_is_video=media_is_video,
             tiny_gap_provider=self._tiny_media_gaps,
+            subtitles=self.subtitles,
+            media_path=self.media_path or "",
+            duration_sec=self._duration_sec,
+            selected_line_index=selected_line_index,
             parent=self
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
