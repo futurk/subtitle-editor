@@ -69,7 +69,7 @@ MIN_MEDIA_GAP_SEC = 0.02
 SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
-EXPORT_CACHE_VERSION = 5
+EXPORT_CACHE_VERSION = 6
 EXPORT_AUDIO_WORKERS = max(1, min(4, os.cpu_count() or 1))
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
@@ -2436,6 +2436,16 @@ class MediaExportWorker(QThread):
             return
 
         video_info = self._probe_video_info() if is_video else None
+        real_video = bool(
+            is_video
+            and video_info
+            and not video_info.get("attached_pic")
+            and self.media_path
+            and os.path.isfile(self.media_path)
+        )
+        static_video = bool(
+            is_video and mode == "concat" and not real_video
+        )
         min_gap_sec = MIN_MEDIA_GAP_SEC if is_video else 0.001
         gap_before, gap_after_last = compute_media_gaps(
             items,
@@ -2450,10 +2460,12 @@ class MediaExportWorker(QThread):
         total_steps = len(items) * (2 if needs_trans else 1)
         if needs_source_media:
             total_steps += 1
-        if is_video:
+        if is_video and not static_video:
             total_steps += len(items)
         if include_media_between:
-            total_steps += gap_count * (2 if is_video else 1)
+            total_steps += gap_count * (
+                1 if static_video else (2 if is_video else 1)
+            )
         if mode == "concat":
             total_steps += 1
         step = 0
@@ -2885,6 +2897,7 @@ class MediaExportWorker(QThread):
                         return
 
                     gap_tag = 0
+                    line_audio_items: dict[str, dict] = {}
 
                     def append_gap_video(gap_range):
                         nonlocal step, gap_tag
@@ -2900,6 +2913,8 @@ class MediaExportWorker(QThread):
                                 gap_audio_path, gap_end - gap_start
                             )
                         audio_segments.append(gap_audio_path)
+                        if static_video:
+                            return
 
                         step += 1
                         self.progress_updated.emit(
@@ -2954,67 +2969,68 @@ class MediaExportWorker(QThread):
                         if not step_durations:
                             continue
                         audio_segments.append(audio_path)
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering video for line {row_idx}/{len(items)}..."
-                        )
-                        segment_path = os.path.join(
-                            tmp_dir, f"line_{row_idx:05d}.{ext}"
-                        )
-                        if not self._file_ready(segment_path):
-                            try:
-                                self._render_video_line(
-                                    item, step_durations, audio_path,
-                                    segment_path, ext,
-                                    video_info, artwork_path, burn_subtitles,
-                                    use_ass_styling, tmp_dir, row_idx
-                                )
-                            except Exception as exc:
-                                raise RuntimeError(
-                                    f"Line {item['source_index']} "
-                                    f"({format_srt_time(item['start'])} → "
-                                    f"{format_srt_time(item['end'])}): {exc}"
-                                ) from exc
-                        segments.append(segment_path)
-                        segment_durations.append(self._wav_duration(audio_path))
+                        if static_video:
+                            line_audio_items[audio_path] = item
+                        else:
+                            step += 1
+                            self.progress_updated.emit(
+                                step, total_steps,
+                                f"Rendering video for line "
+                                f"{row_idx}/{len(items)}..."
+                            )
+                            segment_path = os.path.join(
+                                tmp_dir, f"line_{row_idx:05d}.{ext}"
+                            )
+                            if not self._file_ready(segment_path):
+                                try:
+                                    self._render_video_line(
+                                        item, step_durations, audio_path,
+                                        segment_path, ext,
+                                        video_info, artwork_path, burn_subtitles,
+                                        use_ass_styling, tmp_dir, row_idx
+                                    )
+                                except Exception as exc:
+                                    raise RuntimeError(
+                                        f"Line {item['source_index']} "
+                                        f"({format_srt_time(item['start'])} → "
+                                        f"{format_srt_time(item['end'])}): {exc}"
+                                    ) from exc
+                            segments.append(segment_path)
+                            segment_durations.append(
+                                self._wav_duration(audio_path)
+                            )
 
                         if include_media_between:
                             if row_idx in gap_before:
                                 append_gap_video(gap_before[row_idx])
                         elif row_idx < len(items) and line_pause_sec > 0:
-                            pause_path = os.path.join(
-                                tmp_dir, f"line_{row_idx:05d}_pause.{ext}"
-                            )
                             pause_audio_path = os.path.join(
                                 tmp_dir, f"line_{row_idx:05d}_pause.wav"
                             )
-                            if not self._file_ready(pause_path):
-                                self._render_black_video(
-                                    pause_path, line_pause_sec,
-                                    video_info, ext, tmp_dir, artwork_path
-                                )
                             if not self._wav_ready(pause_audio_path):
                                 self._write_silence_wav(
                                     pause_audio_path, line_pause_sec
                                 )
-                            segments.append(pause_path)
                             audio_segments.append(pause_audio_path)
-                            segment_durations.append(
-                                self._wav_duration(pause_audio_path)
-                            )
+                            if not static_video:
+                                pause_path = os.path.join(
+                                    tmp_dir, f"line_{row_idx:05d}_pause.{ext}"
+                                )
+                                if not self._file_ready(pause_path):
+                                    self._render_black_video(
+                                        pause_path, line_pause_sec,
+                                        video_info, ext, tmp_dir, artwork_path
+                                    )
+                                segments.append(pause_path)
+                                segment_durations.append(
+                                    self._wav_duration(pause_audio_path)
+                                )
 
                     if include_media_between and gap_after_last is not None:
                         append_gap_video(gap_after_last)
 
                     if self._cancelled:
                         self.export_cancelled.emit()
-                        return
-                    if not segments:
-                        self.export_failed.emit(
-                            "No media segments were generated for "
-                            f"concatenation.{self._cache_note()}"
-                        )
                         return
                     if not audio_segments:
                         self.export_failed.emit(
@@ -3023,76 +3039,126 @@ class MediaExportWorker(QThread):
                         )
                         return
 
-                    if len(segments) != len(segment_durations):
-                        raise RuntimeError(
-                            "Media segment duration count does not match "
-                            "segment count."
-                        )
-                    if len(audio_segments) != len(segment_durations):
-                        raise RuntimeError(
-                            "Audio segment count does not match video "
-                            "segment count."
-                        )
-                    total_duration = sum(segment_durations)
-
-                    self.progress_updated.emit(
-                        max(0, total_steps - 1), total_steps,
-                        "Writing final media file..."
-                    )
-                    video_list_path = os.path.join(
-                        tmp_dir, "concat_video.txt"
-                    )
                     audio_list_path = os.path.join(
                         tmp_dir, "concat_audio.txt"
                     )
-                    self._write_concat_media_list(
-                        segments, segment_durations, video_list_path
-                    )
-                    self._write_concat_audio_list(
-                        audio_segments, audio_list_path
-                    )
-
-                    try:
-                        self._mux_concat_media(
-                            video_list_path,
+                    if static_video:
+                        total_duration = 0.0
+                        subtitle_events: list[
+                            tuple[dict, float, float]
+                        ] = []
+                        for segment_path in audio_segments:
+                            segment_duration = self._wav_duration(
+                                segment_path
+                            )
+                            if burn_subtitles:
+                                line_item = line_audio_items.get(
+                                    segment_path
+                                )
+                                if line_item is not None:
+                                    subtitle_events.append((
+                                        line_item,
+                                        total_duration,
+                                        segment_duration
+                                    ))
+                            total_duration += segment_duration
+                        self._write_concat_audio_list(
+                            audio_segments, audio_list_path
+                        )
+                        self.progress_updated.emit(
+                            max(0, total_steps - 1), total_steps,
+                            "Writing final media file..."
+                        )
+                        self._render_static_video_file(
                             audio_list_path,
                             self.target_path,
                             ext,
-                            total_duration
+                            artwork_path,
+                            total_duration,
+                            tmp_dir,
+                            burn_subtitles=burn_subtitles,
+                            use_ass_styling=use_ass_styling,
+                            subtitle_events=subtitle_events,
                         )
-                    except subprocess.CalledProcessError:
+                        self.progress_updated.emit(
+                            total_steps, total_steps,
+                            "Final media file ready."
+                        )
+                    else:
+                        if not segments:
+                            self.export_failed.emit(
+                                "No media segments were generated for "
+                                f"concatenation.{self._cache_note()}"
+                            )
+                            return
+
+                        if len(segments) != len(segment_durations):
+                            raise RuntimeError(
+                                "Media segment duration count does not match "
+                                "segment count."
+                            )
+                        if len(audio_segments) != len(segment_durations):
+                            raise RuntimeError(
+                                "Audio segment count does not match video "
+                                "segment count."
+                            )
+                        total_duration = sum(segment_durations)
+
                         self.progress_updated.emit(
                             max(0, total_steps - 1), total_steps,
-                            "Final mux failed; assembling in two passes..."
+                            "Writing final media file..."
                         )
-                        concat_video_path = os.path.join(
-                            tmp_dir, f"concat_video.{ext}"
+                        video_list_path = os.path.join(
+                            tmp_dir, "concat_video.txt"
                         )
-                        self._concat_media_segments(
-                            segments, segment_durations, ext,
-                            concat_video_path, tmp_dir
+                        self._write_concat_media_list(
+                            segments, segment_durations, video_list_path
                         )
-                        full_audio_path = os.path.join(
-                            tmp_dir, "concat_audio.wav"
+                        self._write_concat_audio_list(
+                            audio_segments, audio_list_path
                         )
-                        self._concat_wav_segments(
-                            audio_segments,
-                            ["-c:a", "pcm_s16le"],
-                            full_audio_path,
-                            tmp_dir
+
+                        try:
+                            self._mux_concat_media(
+                                video_list_path,
+                                audio_list_path,
+                                self.target_path,
+                                ext,
+                                total_duration
+                            )
+                        except subprocess.CalledProcessError:
+                            self.progress_updated.emit(
+                                max(0, total_steps - 1), total_steps,
+                                "Final mux failed; assembling in two passes..."
+                            )
+                            concat_video_path = os.path.join(
+                                tmp_dir, f"concat_video.{ext}"
+                            )
+                            self._concat_media_segments(
+                                segments, segment_durations, ext,
+                                concat_video_path, tmp_dir
+                            )
+                            full_audio_path = os.path.join(
+                                tmp_dir, "concat_audio.wav"
+                            )
+                            self._concat_wav_segments(
+                                audio_segments,
+                                ["-c:a", "pcm_s16le"],
+                                full_audio_path,
+                                tmp_dir
+                            )
+                            total_duration = self._wav_duration(full_audio_path)
+                            self._mux_video_with_audio(
+                                concat_video_path,
+                                full_audio_path,
+                                self.target_path,
+                                ext,
+                                total_duration
+                            )
+                        self.progress_updated.emit(
+                            total_steps, total_steps,
+                            "Final media file ready."
                         )
-                        total_duration = self._wav_duration(full_audio_path)
-                        self._mux_video_with_audio(
-                            concat_video_path,
-                            full_audio_path,
-                            self.target_path,
-                            ext,
-                            total_duration
-                        )
-                    self.progress_updated.emit(
-                        total_steps, total_steps,
-                        "Final media file ready."
-                    )
                 else:
                     segments = []
                     gap_specs: list[tuple[int, float, float]] = []
@@ -3400,38 +3466,77 @@ class MediaExportWorker(QThread):
         )
 
     @staticmethod
-    def _write_burn_srt(item: dict, duration: float, tmp_dir: str, tag: int) -> str:
+    def _burn_item_text(item: dict) -> tuple[str, str]:
         original = re.sub(r"\s+", " ", str(item.get("text", ""))).strip()
         translation = re.sub(
             r"\s+", " ", str(item.get("translation", ""))
         ).strip()
-        lines = [line for line in (original, translation) if line]
-        if not lines:
-            return ""
+        return original, translation
 
-        path = os.path.join(tmp_dir, f"burn_{tag:05d}.srt")
-        end_time = format_srt_time(max(0.05, duration))
+    def _write_burn_srt_events(
+        self,
+        events: list[tuple[dict, float, float]],
+        path: str
+    ) -> str:
+        blocks: list[str] = []
+        for item, start, duration in events:
+            original, translation = self._burn_item_text(item)
+            lines = [line for line in (original, translation) if line]
+            if not lines:
+                continue
+            start_time = format_srt_time(max(0.0, start))
+            end_time = format_srt_time(max(start + 0.05, start + duration))
+            blocks.append(
+                f"{len(blocks) + 1}\n"
+                f"{start_time} --> {end_time}\n"
+                + "\n".join(lines)
+                + "\n"
+            )
+        if not blocks:
+            return ""
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write("1\n")
-            handle.write(f"00:00:00,000 --> {end_time}\n")
-            handle.write("\n".join(lines))
-            handle.write("\n")
+            handle.write("\n".join(blocks))
         return path
 
-    def _write_burn_ass(
+    def _write_burn_srt(self, item: dict, duration: float, tmp_dir: str, tag: int) -> str:
+        path = os.path.join(tmp_dir, f"burn_{tag:05d}.srt")
+        return self._write_burn_srt_events([(item, 0.0, duration)], path)
+
+    def _write_burn_ass_events(
         self,
-        item: dict,
-        duration: float,
+        events: list[tuple[dict, float, float]],
         width: int,
         height: int,
-        tmp_dir: str,
-        tag: int
+        path: str
     ) -> str:
-        original = re.sub(r"\s+", " ", str(item.get("text", ""))).strip()
-        translation = re.sub(
-            r"\s+", " ", str(item.get("translation", ""))
-        ).strip()
-        if not original and not translation:
+        dialogues: list[str] = []
+        for item, start, duration in events:
+            original, translation = self._burn_item_text(item)
+            if not original and not translation:
+                continue
+            start_time = self._ass_timestamp(max(0.0, start))
+            end_time = self._ass_timestamp(max(start + 0.05, start + duration))
+            if original and translation:
+                text = (
+                    f"{self._ass_escape(original)}\\N"
+                    "{\\rTranslation}"
+                    f"{self._ass_escape(translation)}"
+                )
+                dialogues.append(
+                    f"Dialogue: 0,{start_time},{end_time},Original,,0,0,0,,"
+                    f"{text}\n"
+                )
+            elif original:
+                dialogues.append(
+                    f"Dialogue: 0,{start_time},{end_time},Original,,0,0,0,,"
+                    f"{self._ass_escape(original)}\n"
+                )
+            elif translation:
+                dialogues.append(
+                    f"Dialogue: 0,{start_time},{end_time},Translation,,0,0,0,,"
+                    f"{self._ass_escape(translation)}\n"
+                )
+        if not dialogues:
             return ""
 
         # libass uses a 288-unit vertical script space by default. The SRT
@@ -3450,8 +3555,6 @@ class MediaExportWorker(QThread):
         # aspect-corrected script width rather than raw output pixels.
         side_margin = max(10, int(play_res_x * 0.06))
 
-        path = os.path.join(tmp_dir, f"burn_{tag:05d}.ass")
-        end_time = self._ass_timestamp(max(0.05, duration))
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(
                 "[Script Info]\n"
@@ -3475,27 +3578,22 @@ class MediaExportWorker(QThread):
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
                 "MarginV, Effect, Text\n"
             )
-            if original and translation:
-                text = (
-                    f"{self._ass_escape(original)}\\N"
-                    "{\\rTranslation}"
-                    f"{self._ass_escape(translation)}"
-                )
-                handle.write(
-                    f"Dialogue: 0,0:00:00.00,{end_time},Original,,0,0,0,,"
-                    f"{text}\n"
-                )
-            elif original:
-                handle.write(
-                    f"Dialogue: 0,0:00:00.00,{end_time},Original,,0,0,0,,"
-                    f"{self._ass_escape(original)}\n"
-                )
-            elif translation:
-                handle.write(
-                    f"Dialogue: 0,0:00:00.00,{end_time},Translation,,0,0,0,,"
-                    f"{self._ass_escape(translation)}\n"
-                )
+            handle.write("".join(dialogues))
         return path
+
+    def _write_burn_ass(
+        self,
+        item: dict,
+        duration: float,
+        width: int,
+        height: int,
+        tmp_dir: str,
+        tag: int
+    ) -> str:
+        path = os.path.join(tmp_dir, f"burn_{tag:05d}.ass")
+        return self._write_burn_ass_events(
+            [(item, 0.0, duration)], width, height, path
+        )
 
     def _line_step_durations(
         self,
@@ -3793,6 +3891,19 @@ class MediaExportWorker(QThread):
             return ""
         return f"ass={os.path.basename(ass_path)}"
 
+    @staticmethod
+    def _srt_burn_style(height: int) -> str:
+        font_size = max(18, int(height / 28))
+        margin = max(20, int(height * 0.04))
+        return (
+            "FontName=DejaVu Sans,"
+            f"FontSize={font_size},"
+            "PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,"
+            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
+            f"MarginV={margin}"
+        )
+
     def _burn_filter_srt(
         self,
         item: dict,
@@ -3804,20 +3915,118 @@ class MediaExportWorker(QThread):
         srt_path = self._write_burn_srt(item, duration, tmp_dir, tag)
         if not srt_path:
             return ""
-        font_size = max(18, int(height / 28))
-        margin = max(20, int(height * 0.04))
-        style = (
-            "FontName=DejaVu Sans,"
-            f"FontSize={font_size},"
-            "PrimaryColour=&H00FFFFFF,"
-            "OutlineColour=&H00000000,"
-            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,"
-            f"MarginV={margin}"
-        )
+        style = self._srt_burn_style(height)
         return (
             f"subtitles={os.path.basename(srt_path)}:"
             f"force_style='{style}'"
         )
+
+    def _timeline_burn_filter(
+        self,
+        events: list[tuple[dict, float, float]],
+        width: int,
+        height: int,
+        tmp_dir: str,
+        use_ass_styling: bool
+    ) -> str:
+        if not events:
+            return ""
+        if use_ass_styling:
+            path = os.path.join(tmp_dir, "burn_timeline.ass")
+            ass_path = self._write_burn_ass_events(
+                events, width, height, path
+            )
+            return (
+                f"ass={os.path.basename(ass_path)}" if ass_path else ""
+            )
+        path = os.path.join(tmp_dir, "burn_timeline.srt")
+        srt_path = self._write_burn_srt_events(events, path)
+        if not srt_path:
+            return ""
+        style = self._srt_burn_style(height)
+        return (
+            f"subtitles={os.path.basename(srt_path)}:"
+            f"force_style='{style}'"
+        )
+
+    def _render_static_video_file(
+        self,
+        audio_list_path: str,
+        out_file: str,
+        ext: str,
+        artwork_path: str,
+        duration: float,
+        tmp_dir: str,
+        burn_subtitles: bool = False,
+        use_ass_styling: bool = False,
+        subtitle_events: list[tuple[dict, float, float]] | None = None
+    ):
+        width = DEFAULT_VIDEO_WIDTH - (DEFAULT_VIDEO_WIDTH % 2)
+        height = DEFAULT_VIDEO_HEIGHT - (DEFAULT_VIDEO_HEIGHT % 2)
+        fps = DEFAULT_VIDEO_FPS
+        subtitle_filter = ""
+        if burn_subtitles:
+            subtitle_filter = self._timeline_burn_filter(
+                subtitle_events or [],
+                width,
+                height,
+                tmp_dir,
+                use_ass_styling
+            )
+
+        if artwork_path and os.path.isfile(artwork_path):
+            inputs = [
+                "-loop", "1",
+                "-framerate", f"{fps:g}",
+                "-i", os.path.abspath(artwork_path),
+            ]
+            video_filter = (
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                "setsar=1,"
+                f"fps={fps:g},"
+                "format=yuv420p"
+            )
+        else:
+            inputs = [
+                "-f", "lavfi",
+                "-i",
+                f"color=c=black:s={width}x{height}:r={fps:g}:"
+                f"d={duration:.6f}",
+            ]
+            video_filter = f"fps={fps:g},format=yuv420p"
+        if subtitle_filter:
+            video_filter = f"{video_filter},{subtitle_filter}"
+
+        part_file = _partial_file_path(out_file)
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            *inputs,
+            "-f", "concat", "-safe", "0",
+            "-i", os.path.abspath(audio_list_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-vf", video_filter,
+            *self._video_codec_args(ext),
+            "-t", f"{duration:.6f}",
+            part_file,
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            os.replace(part_file, out_file)
+        except Exception:
+            try:
+                if os.path.exists(part_file):
+                    os.remove(part_file)
+            except OSError:
+                pass
+            raise
 
     def _render_black_video(
         self,
