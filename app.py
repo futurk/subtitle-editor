@@ -68,7 +68,7 @@ MIN_MEDIA_GAP_SEC = 0.02
 SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
-EXPORT_CACHE_VERSION = 4
+EXPORT_CACHE_VERSION = 5
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
@@ -2339,7 +2339,6 @@ class MediaExportWorker(QThread):
         mode = self.options["mode"]                         # "separate" | "concat"
         sequence = normalize_sequence_steps(self.options["sequence"])
         ext = self.options["ext"]                           # "wav" | "mp3" | "m4a"
-        leading_silence_sec = self.options["leading_silence_ms"] / 1000.0
         padding_sec = self.options["padding_ms"] / 1000.0
         line_pause_sec = self.options["line_pause_ms"] / 1000.0
         prevent_source_overlap = bool(
@@ -2442,7 +2441,6 @@ class MediaExportWorker(QThread):
                 "mode": mode,
                 "ext": ext,
                 "sequence": sequence,
-                "leading_silence_ms": int(round(leading_silence_sec * 1000)),
                 "padding_ms": int(round(padding_sec * 1000)),
                 "prevent_source_overlap": prevent_source_overlap,
                 "line_pause_ms": int(round(line_pause_sec * 1000)),
@@ -2644,7 +2642,6 @@ class MediaExportWorker(QThread):
                                 self._render_single_line_file(
                                     item,
                                     sequence,
-                                    leading_silence_sec,
                                     ["-c:a", "pcm_s16le"],
                                     audio_path,
                                     line_media
@@ -2668,8 +2665,7 @@ class MediaExportWorker(QThread):
                                     item, step_durations, audio_path,
                                     video_path, ext,
                                     video_info, artwork_path, burn_subtitles,
-                                    use_ass_styling, tmp_dir, idx,
-                                    leading_silence_sec
+                                    use_ass_styling, tmp_dir, idx
                                 )
                             except Exception as exc:
                                 raise RuntimeError(
@@ -2699,7 +2695,7 @@ class MediaExportWorker(QThread):
                                 f"Rendering clip ({idx}/{len(items)})..."
                             )
                             self._render_single_line_file(
-                                item, sequence, leading_silence_sec,
+                                item, sequence,
                                 codec_args, clip_path,
                                 source_audio_path or self.media_path
                             )
@@ -2729,28 +2725,6 @@ class MediaExportWorker(QThread):
                     segments: list[str] = []
                     segment_durations: list[float] = []
                     audio_segments: list[str] = []
-
-                    if leading_silence_sec > 0:
-                        lead_path = os.path.join(
-                            tmp_dir, f"leading_silence.{ext}"
-                        )
-                        lead_audio_path = os.path.join(
-                            tmp_dir, "leading_silence.wav"
-                        )
-                        if not self._file_ready(lead_path):
-                            self._render_black_video(
-                                lead_path, leading_silence_sec,
-                                video_info, ext, tmp_dir, artwork_path
-                            )
-                        if not self._wav_ready(lead_audio_path):
-                            self._write_silence_wav(
-                                lead_audio_path, leading_silence_sec
-                            )
-                        segments.append(lead_path)
-                        audio_segments.append(lead_audio_path)
-                        segment_durations.append(
-                            self._wav_duration(lead_audio_path)
-                        )
 
                     gap_media_path = source_audio_path
                     gap_tag = 0
@@ -2834,7 +2808,6 @@ class MediaExportWorker(QThread):
                             self._render_single_line_file(
                                 item,
                                 sequence,
-                                0.0,
                                 ["-c:a", "pcm_s16le"],
                                 audio_path,
                                 line_media
@@ -2990,14 +2963,6 @@ class MediaExportWorker(QThread):
                 else:
                     segments = []
 
-                    if leading_silence_sec > 0:
-                        lead_path = os.path.join(tmp_dir, "leading_silence.wav")
-                        if not self._wav_ready(lead_path):
-                            self._write_silence_wav(
-                                lead_path, leading_silence_sec
-                            )
-                        segments.append(lead_path)
-
                     gap_media_path = source_audio_path
                     gap_tag = 0
 
@@ -3040,7 +3005,6 @@ class MediaExportWorker(QThread):
                             self._render_single_line_file(
                                 item,
                                 sequence,
-                                0.0,
                                 ["-c:a", "pcm_s16le"],
                                 segment_path,
                                 source_audio_path or self.media_path
@@ -3433,22 +3397,10 @@ class MediaExportWorker(QThread):
         burn_subtitles: bool,
         use_ass_styling: bool,
         tmp_dir: str,
-        tag: int,
-        leading_silence_sec: float = 0.0
+        tag: int
     ):
         """Builds one line video from sequence steps and the line audio."""
         steps = list(step_durations)
-        if leading_silence_sec > 0.01:
-            steps.insert(
-                0,
-                (
-                    {
-                        "type": SEQUENCE_SILENCE,
-                        "duration_ms": int(leading_silence_sec * 1000),
-                    },
-                    leading_silence_sec,
-                )
-            )
         duration = sum(step_duration for _step, step_duration in steps)
         if duration <= 0.01:
             raise RuntimeError("The generated audio segment is empty.")
@@ -3987,7 +3939,6 @@ class MediaExportWorker(QThread):
             self._render_single_line_file(
                 self._gap_item(start, end),
                 [{"type": SEQUENCE_ORIGINAL, "speed": 1.0}],
-                0.0,
                 ["-c:a", "pcm_s16le"],
                 out_file,
                 media_path,
@@ -4031,7 +3982,6 @@ class MediaExportWorker(QThread):
         self,
         item: dict,
         sequence: list[dict],
-        leading_silence_sec: float,
         codec_args: list[str],
         out_file: str,
         media_path: str
@@ -4061,12 +4011,6 @@ class MediaExportWorker(QThread):
 
         filter_parts: list[str] = []
         concat_labels: list[str] = []
-
-        if leading_silence_sec > 0:
-            filter_parts.append(
-                f"anullsrc=r=44100:cl=stereo:d={leading_silence_sec:.3f}[lead]"
-            )
-            concat_labels.append("[lead]")
 
         for step_i, step in enumerate(sequence):
             step_type = step["type"]
@@ -4653,12 +4597,6 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_voice = QComboBox()
         self._populate_voice_combo()
 
-        self.spin_leading_silence = QSpinBox()
-        self.spin_leading_silence.setRange(0, 30000)
-        self.spin_leading_silence.setSingleStep(100)
-        self.spin_leading_silence.setValue(0)
-        self.spin_leading_silence.setSuffix(" ms")
-
         self.spin_line_pause = QSpinBox()
         self.spin_line_pause.setRange(0, 30000)
         self.spin_line_pause.setSingleStep(100)
@@ -4773,13 +4711,12 @@ class ExportMediaClipsDialog(QDialog):
         sequence_form.addRow("", self.lbl_voice_status)
         left_column.addWidget(sequence_group)
 
-        timing_group = QGroupBox("Timing and Context")
-        timing_form = QFormLayout(timing_group)
-        timing_form.setSpacing(8)
-        timing_form.addRow("Leading Silence:", self.spin_leading_silence)
-        timing_form.addRow("Original Context (max):", self.spin_padding)
-        timing_form.addRow(self.chk_prevent_overlap)
-        right_column.addWidget(timing_group)
+        context_group = QGroupBox("Original Context")
+        context_form = QFormLayout(context_group)
+        context_form.setSpacing(8)
+        context_form.addRow("Context Margin (max):", self.spin_padding)
+        context_form.addRow(self.chk_prevent_overlap)
+        right_column.addWidget(context_group)
 
         self.video_group = QGroupBox("Video Subtitles")
         video_form = QFormLayout(self.video_group)
@@ -4818,7 +4755,6 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_voice.currentIndexChanged.connect(self._update_voice_status)
         self.chk_burn_subtitles.toggled.connect(self._update_state)
         self.chk_use_ass.toggled.connect(self._update_state)
-        self.spin_leading_silence.valueChanged.connect(self._update_state)
         self.spin_line_pause.valueChanged.connect(self._update_state)
 
         self._update_state()
@@ -5065,8 +5001,6 @@ class ExportMediaClipsDialog(QDialog):
 
         ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         pattern_preview = sequence_preview(steps)
-        lead_ms = self.spin_leading_silence.value()
-        lead_note = f"{lead_ms}ms leading silence + " if lead_ms > 0 else ""
         if is_video and self.chk_burn_subtitles.isChecked():
             video_note = (
                 " with custom-styled burned subtitles"
@@ -5094,13 +5028,13 @@ class ExportMediaClipsDialog(QDialog):
                 lp = self.spin_line_pause.value()
                 lp_note = f" (+ {lp}ms between lines)" if lp > 0 else ""
             self.info_label.setText(
-                f"{lead_note}[{pattern_preview}]{media_note}{lp_note} → "
+                f"[{pattern_preview}]{media_note}{lp_note} → "
                 f"single .{ext} file ({self._line_count} lines){video_note}."
             )
             ok_btn.setText("Choose File and Export")
         else:
             self.info_label.setText(
-                f"Per file: {lead_note}{pattern_preview} → {self._line_count} "
+                f"Per file: {pattern_preview} → {self._line_count} "
                 f"separate .{ext} files{video_note}."
             )
             ok_btn.setText("Choose Folder and Export")
@@ -5178,7 +5112,6 @@ class ExportMediaClipsDialog(QDialog):
             "mode": mode,
             "sequence": self._current_sequence(),
             "ext": str(self.combo_format.currentData()),
-            "leading_silence_ms": self.spin_leading_silence.value(),
             "padding_ms": self.spin_padding.value(),
             "prevent_source_overlap": self.chk_prevent_overlap.isChecked(),
             "line_pause_ms": self.spin_line_pause.value(),
