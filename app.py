@@ -8,6 +8,7 @@ import bisect
 import locale
 import functools
 import hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import shutil
 import tempfile
 import wave
@@ -69,6 +70,7 @@ SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
 EXPORT_CACHE_VERSION = 5
+EXPORT_AUDIO_WORKERS = max(1, min(4, os.cpu_count() or 1))
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
@@ -2335,6 +2337,51 @@ class MediaExportWorker(QThread):
             )
         return ""
 
+    def _run_audio_tasks(
+        self,
+        tasks: list[tuple[str, object]],
+        start_step: int,
+        total_steps: int
+    ) -> tuple[int, bool]:
+        """Renders independent audio tasks in parallel."""
+        if not tasks:
+            return start_step, self._cancelled
+
+        step = start_step
+        if EXPORT_AUDIO_WORKERS <= 1 or len(tasks) == 1:
+            for label, fn in tasks:
+                if self._cancelled:
+                    return step, True
+                fn()
+                step += 1
+                self.progress_updated.emit(step, total_steps, label)
+            return step, False
+
+        def guarded(fn):
+            if self._cancelled:
+                return False
+            fn()
+            return True
+
+        workers = min(EXPORT_AUDIO_WORKERS, len(tasks))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_map = {
+                executor.submit(guarded, fn): label
+                for label, fn in tasks
+            }
+            try:
+                for future in as_completed(future_map):
+                    label = future_map[future]
+                    if not future.result():
+                        continue
+                    step += 1
+                    self.progress_updated.emit(step, total_steps, label)
+            except Exception:
+                for future in future_map:
+                    future.cancel()
+                raise
+        return step, self._cancelled
+
     def run(self):
         mode = self.options["mode"]                         # "separate" | "concat"
         sequence = normalize_sequence_steps(self.options["sequence"])
@@ -2603,6 +2650,67 @@ class MediaExportWorker(QThread):
 
             # Stage 2: Assemble via FFmpeg
             if mode == "separate":
+                line_media = source_audio_path or self.media_path
+                audio_tasks: list[tuple[str, object]] = []
+                for idx, item in enumerate(items, start=1):
+                    if is_video:
+                        video_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.{ext}"
+                        )
+                        if self._file_ready(video_path):
+                            continue
+                        audio_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.wav"
+                        )
+                        if self._wav_ready(audio_path):
+                            audio_tasks.append((
+                                f"Using cached audio for line "
+                                f"{idx}/{len(items)}...",
+                                lambda: None
+                            ))
+                        else:
+                            audio_tasks.append((
+                                f"Rendering audio for line "
+                                f"{idx}/{len(items)}...",
+                                functools.partial(
+                                    self._render_single_line_file,
+                                    item,
+                                    sequence,
+                                    ["-c:a", "pcm_s16le"],
+                                    audio_path,
+                                    line_media
+                                )
+                            ))
+                    else:
+                        clip_path = os.path.join(
+                            tmp_dir, f"line_{idx:05d}.{ext}"
+                        )
+                        if self._file_ready(clip_path):
+                            audio_tasks.append((
+                                f"Using cached clip for line "
+                                f"{idx}/{len(items)}...",
+                                lambda: None
+                            ))
+                        else:
+                            audio_tasks.append((
+                                f"Rendering clip ({idx}/{len(items)})...",
+                                functools.partial(
+                                    self._render_single_line_file,
+                                    item,
+                                    sequence,
+                                    codec_args,
+                                    clip_path,
+                                    line_media
+                                )
+                            ))
+
+                step, cancelled = self._run_audio_tasks(
+                    audio_tasks, step, total_steps
+                )
+                if cancelled:
+                    self.export_cancelled.emit()
+                    return
+
                 exported_count = 0
                 separate_outputs: list[tuple[str, str]] = []
                 for idx, item in enumerate(items, start=1):
@@ -2620,8 +2728,6 @@ class MediaExportWorker(QThread):
                         video_path = os.path.join(
                             tmp_dir, f"line_{idx:05d}.{ext}"
                         )
-                        line_media = source_audio_path or self.media_path
-                        audio_ready = self._wav_ready(audio_path)
                         video_ready = self._file_ready(video_path)
 
                         if video_ready:
@@ -2632,22 +2738,7 @@ class MediaExportWorker(QThread):
                                 f"{idx}/{len(items)}..."
                             )
                         else:
-                            step += 1
-                            self.progress_updated.emit(
-                                step, total_steps,
-                                f"Rendering audio for line "
-                                f"{idx}/{len(items)}..."
-                            )
-                            if not audio_ready:
-                                self._render_single_line_file(
-                                    item,
-                                    sequence,
-                                    ["-c:a", "pcm_s16le"],
-                                    audio_path,
-                                    line_media
-                                )
-                                audio_ready = self._wav_ready(audio_path)
-                            if not audio_ready:
+                            if not self._wav_ready(audio_path):
                                 continue
                             step_durations = self._line_step_durations(
                                 item, sequence, line_media
@@ -2681,32 +2772,14 @@ class MediaExportWorker(QThread):
                         clip_path = os.path.join(
                             tmp_dir, f"line_{idx:05d}.{ext}"
                         )
-                        if self._file_ready(clip_path):
-                            step += 1
-                            self.progress_updated.emit(
-                                step, total_steps,
-                                f"Using cached clip for line "
-                                f"{idx}/{len(items)}..."
-                            )
-                        else:
-                            step += 1
-                            self.progress_updated.emit(
-                                step, total_steps,
-                                f"Rendering clip ({idx}/{len(items)})..."
-                            )
-                            self._render_single_line_file(
-                                item, sequence,
-                                codec_args, clip_path,
-                                source_audio_path or self.media_path
-                            )
                         if not self._file_ready(clip_path):
                             continue
                         separate_outputs.append((clip_path, out_file))
                     exported_count += 1
 
-                if self._cancelled:
-                    self.export_cancelled.emit()
-                    return
+                    if self._cancelled:
+                        self.export_cancelled.emit()
+                        return
                 self.progress_updated.emit(
                     step, total_steps,
                     "Writing output files..."
@@ -2726,7 +2799,91 @@ class MediaExportWorker(QThread):
                     segment_durations: list[float] = []
                     audio_segments: list[str] = []
 
+                    gap_specs: list[tuple[int, float, float]] = []
+                    if include_media_between:
+                        gap_index = 0
+                        if 0 in gap_before:
+                            gap_index += 1
+                            gap_specs.append(
+                                (gap_index, *gap_before[0])
+                            )
+                        for row_idx in range(1, len(items) + 1):
+                            if row_idx in gap_before:
+                                gap_index += 1
+                                gap_specs.append(
+                                    (gap_index, *gap_before[row_idx])
+                                )
+                        if gap_after_last is not None:
+                            gap_index += 1
+                            gap_specs.append(
+                                (gap_index, *gap_after_last)
+                            )
+
                     gap_media_path = source_audio_path
+                    line_media = source_audio_path or self.media_path
+                    audio_tasks: list[tuple[str, object]] = []
+                    for row_idx, item in enumerate(items, start=1):
+                        audio_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}.wav"
+                        )
+                        if self._wav_ready(audio_path):
+                            audio_tasks.append((
+                                f"Using cached audio for line "
+                                f"{row_idx}/{len(items)}...",
+                                lambda: None
+                            ))
+                        else:
+                            audio_tasks.append((
+                                f"Rendering audio for line "
+                                f"{row_idx}/{len(items)}...",
+                                functools.partial(
+                                    self._render_single_line_file,
+                                    item,
+                                    sequence,
+                                    ["-c:a", "pcm_s16le"],
+                                    audio_path,
+                                    line_media
+                                )
+                            ))
+                    for tag, gap_start, gap_end in gap_specs:
+                        gap_audio_path = os.path.join(
+                            tmp_dir, f"gap_audio_{tag:05d}.wav"
+                        )
+                        if self._wav_ready(gap_audio_path):
+                            audio_tasks.append((
+                                f"Using cached media gap audio "
+                                f"{tag}/{gap_count}...",
+                                lambda: None
+                            ))
+                        else:
+                            def render_gap_audio(
+                                gap_start=gap_start,
+                                gap_end=gap_end,
+                                gap_audio_path=gap_audio_path,
+                                gap_media_path=gap_media_path
+                            ):
+                                self._render_gap_audio(
+                                    gap_start, gap_end,
+                                    gap_audio_path, gap_media_path
+                                )
+                                if not self._wav_ready(gap_audio_path):
+                                    self._write_silence_wav(
+                                        gap_audio_path,
+                                        gap_end - gap_start
+                                    )
+                            audio_tasks.append((
+                                f"Rendering media gap audio "
+                                f"{tag}/{gap_count}...",
+                                render_gap_audio
+                            ))
+
+                    step, cancelled = self._run_audio_tasks(
+                        audio_tasks, step, total_steps
+                    )
+                    if cancelled:
+                        self.export_cancelled.emit()
+                        return
+
                     gap_tag = 0
 
                     def append_gap_video(gap_range):
@@ -2735,19 +2892,9 @@ class MediaExportWorker(QThread):
                             return
                         gap_start, gap_end = gap_range
                         gap_tag += 1
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering media gap audio {gap_tag}/{gap_count}..."
-                        )
                         gap_audio_path = os.path.join(
                             tmp_dir, f"gap_audio_{gap_tag:05d}.wav"
                         )
-                        if not self._wav_ready(gap_audio_path):
-                            self._render_gap_audio(
-                                gap_start, gap_end, gap_audio_path,
-                                gap_media_path
-                            )
                         if not self._wav_ready(gap_audio_path):
                             self._write_silence_wav(
                                 gap_audio_path, gap_end - gap_start
@@ -2795,23 +2942,9 @@ class MediaExportWorker(QThread):
                             self.export_cancelled.emit()
                             return
 
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering audio for line {row_idx}/{len(items)}..."
-                        )
                         audio_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.wav"
                         )
-                        line_media = source_audio_path or self.media_path
-                        if not self._wav_ready(audio_path):
-                            self._render_single_line_file(
-                                item,
-                                sequence,
-                                ["-c:a", "pcm_s16le"],
-                                audio_path,
-                                line_media
-                            )
                         if not self._wav_ready(audio_path):
                             continue
 
@@ -2962,29 +3095,94 @@ class MediaExportWorker(QThread):
                     )
                 else:
                     segments = []
+                    gap_specs: list[tuple[int, float, float]] = []
+                    if include_media_between:
+                        gap_index = 0
+                        if 0 in gap_before:
+                            gap_index += 1
+                            gap_specs.append(
+                                (gap_index, *gap_before[0])
+                            )
+                        for row_idx in range(1, len(items) + 1):
+                            if row_idx in gap_before:
+                                gap_index += 1
+                                gap_specs.append(
+                                    (gap_index, *gap_before[row_idx])
+                                )
+                        if gap_after_last is not None:
+                            gap_index += 1
+                            gap_specs.append(
+                                (gap_index, *gap_after_last)
+                            )
 
                     gap_media_path = source_audio_path
+                    line_media = source_audio_path or self.media_path
+                    audio_tasks: list[tuple[str, object]] = []
+                    for row_idx, item in enumerate(items, start=1):
+                        segment_path = os.path.join(
+                            tmp_dir, f"line_{row_idx:05d}.wav"
+                        )
+                        if self._wav_ready(segment_path):
+                            audio_tasks.append((
+                                f"Using cached line "
+                                f"{row_idx}/{len(items)}...",
+                                lambda: None
+                            ))
+                        else:
+                            audio_tasks.append((
+                                f"Rendering line "
+                                f"{row_idx}/{len(items)}...",
+                                functools.partial(
+                                    self._render_single_line_file,
+                                    item,
+                                    sequence,
+                                    ["-c:a", "pcm_s16le"],
+                                    segment_path,
+                                    line_media
+                                )
+                            ))
+                    for tag, gap_start, gap_end in gap_specs:
+                        gap_path = os.path.join(
+                            tmp_dir, f"gap_{tag:05d}.wav"
+                        )
+                        if self._wav_ready(gap_path):
+                            audio_tasks.append((
+                                f"Using cached media gap "
+                                f"{tag}/{gap_count}...",
+                                lambda: None
+                            ))
+                        else:
+                            audio_tasks.append((
+                                f"Rendering media gap "
+                                f"{tag}/{gap_count}...",
+                                functools.partial(
+                                    self._render_gap_audio,
+                                    gap_start,
+                                    gap_end,
+                                    gap_path,
+                                    gap_media_path
+                                )
+                            ))
+
+                    step, cancelled = self._run_audio_tasks(
+                        audio_tasks, step, total_steps
+                    )
+                    if cancelled:
+                        self.export_cancelled.emit()
+                        return
+
                     gap_tag = 0
 
                     def append_gap_audio(gap_range):
-                        nonlocal step, gap_tag
+                        nonlocal gap_tag
                         if gap_range is None:
                             return
-                        gap_start, gap_end = gap_range
                         gap_tag += 1
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering media gap {gap_tag}/{gap_count}..."
-                        )
-                        gap_path = os.path.join(
-                            tmp_dir, f"gap_{gap_tag:05d}.wav"
-                        )
-                        if not self._wav_ready(gap_path):
-                            self._render_gap_audio(
-                                gap_start, gap_end, gap_path, gap_media_path
+                        segments.append(
+                            os.path.join(
+                                tmp_dir, f"gap_{gap_tag:05d}.wav"
                             )
-                        segments.append(gap_path)
+                        )
 
                     if include_media_between and 0 in gap_before:
                         append_gap_audio(gap_before[0])
@@ -2993,22 +3191,9 @@ class MediaExportWorker(QThread):
                         if self._cancelled:
                             self.export_cancelled.emit()
                             return
-                        step += 1
-                        self.progress_updated.emit(
-                            step, total_steps,
-                            f"Rendering line {row_idx}/{len(items)}..."
-                        )
                         segment_path = os.path.join(
                             tmp_dir, f"line_{row_idx:05d}.wav"
                         )
-                        if not self._wav_ready(segment_path):
-                            self._render_single_line_file(
-                                item,
-                                sequence,
-                                ["-c:a", "pcm_s16le"],
-                                segment_path,
-                                source_audio_path or self.media_path
-                            )
                         if not self._wav_ready(segment_path):
                             continue
                         segments.append(segment_path)
