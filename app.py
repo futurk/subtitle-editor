@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QPlainTextEdit, QStyle, QSizePolicy,
     QAbstractItemView, QCheckBox, QFrame, QDialog, QSpinBox,
     QDialogButtonBox, QInputDialog, QMenu, QFormLayout, QComboBox,
-    QProgressDialog, QDoubleSpinBox, QGroupBox, QStyleFactory,
+    QProgressDialog, QProgressBar, QDoubleSpinBox, QGroupBox, QStyleFactory,
     QListWidget, QListWidgetItem, QRadioButton
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -2240,8 +2240,76 @@ def _evict_export_cache(cache_root: str, keep_dir: str):
 
 # --- Background Media Export Worker (QThread) ---
 
+class ExportProgressDialog(QDialog):
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Export Media Clips")
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        self.lbl_stage = QLabel("Preparing media export...")
+        layout.addWidget(self.lbl_stage)
+
+        self.bar_stage = QProgressBar()
+        self.bar_stage.setRange(0, 100)
+        self.bar_stage.setValue(0)
+        layout.addWidget(self.bar_stage)
+
+        self.lbl_final = QLabel("")
+        self.bar_final = QProgressBar()
+        self.bar_final.setRange(0, 100)
+        self.bar_final.setValue(0)
+        self.lbl_final.hide()
+        self.bar_final.hide()
+        layout.addWidget(self.lbl_final)
+        layout.addWidget(self.bar_final)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel
+        )
+        self.btn_cancel = buttons.button(
+            QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.rejected.connect(self._request_cancel)
+        layout.addWidget(buttons)
+
+    def set_stage_progress(self, current: int, total: int, message: str):
+        self.lbl_stage.setText(message)
+        total = max(1, int(total))
+        self.bar_stage.setRange(0, total)
+        self.bar_stage.setValue(max(0, min(int(current), total)))
+
+    def set_final_progress(self, percent: int, message: str):
+        percent = max(0, min(100, int(percent)))
+        self.lbl_final.show()
+        self.bar_final.show()
+        self.bar_final.setValue(percent)
+        self.lbl_final.setText(f"{message} {percent}%")
+
+    def _request_cancel(self):
+        self.btn_cancel.setEnabled(False)
+        self.lbl_stage.setText("Cancelling export...")
+        self.cancelled.emit()
+
+    def reject(self):
+        if self.btn_cancel.isEnabled():
+            self._request_cancel()
+            return
+        super().reject()
+
+
+class _ExportCancelled(Exception):
+    pass
+
+
 class MediaExportWorker(QThread):
     progress_updated = pyqtSignal(int, int, str)  # current, total, status_message
+    final_progress_updated = pyqtSignal(int, str) # percent, status_message
     export_finished = pyqtSignal(str)             # summary message
     export_failed = pyqtSignal(str)               # error message
     export_cancelled = pyqtSignal()
@@ -2336,6 +2404,119 @@ class MediaExportWorker(QThread):
                 "cached work."
             )
         return ""
+
+    @staticmethod
+    def _terminate_process(proc):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_ffmpeg_time(value: str) -> float:
+        try:
+            parts = value.split(":")
+            if len(parts) == 3:
+                return (
+                    int(parts[0]) * 3600
+                    + int(parts[1]) * 60
+                    + float(parts[2])
+                )
+        except (TypeError, ValueError):
+            pass
+        return 0.0
+
+    def _run_ffmpeg_with_progress(
+        self,
+        cmd: list[str],
+        duration: float,
+        label: str,
+        cwd: str | None = None
+    ):
+        full_cmd = list(cmd)
+        if full_cmd:
+            full_cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
+        self.final_progress_updated.emit(0, label)
+        duration = max(0.001, float(duration))
+        stderr_file = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.Popen(
+                full_cmd,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+                bufsize=1,
+            )
+        except Exception:
+            stderr_file.close()
+            raise
+
+        last_percent = -1
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    if self._cancelled:
+                        self._terminate_process(proc)
+                        raise _ExportCancelled()
+                    line = raw_line.strip()
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    if key in ("out_time_us", "out_time_ms"):
+                        try:
+                            time_sec = float(value) / 1_000_000.0
+                        except ValueError:
+                            continue
+                    elif key == "out_time":
+                        time_sec = self._parse_ffmpeg_time(value)
+                    elif key == "progress" and value == "end":
+                        if last_percent != 100:
+                            last_percent = 100
+                            self.final_progress_updated.emit(100, label)
+                        continue
+                    else:
+                        continue
+                    percent = max(
+                        0,
+                        min(100, int(time_sec * 100 / duration))
+                    )
+                    if percent != last_percent:
+                        last_percent = percent
+                        self.final_progress_updated.emit(percent, label)
+            returncode = proc.wait()
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read()
+            if self._cancelled:
+                raise _ExportCancelled()
+            if returncode != 0:
+                raise subprocess.CalledProcessError(
+                    returncode,
+                    full_cmd,
+                    output=None,
+                    stderr=stderr_bytes,
+                )
+            if last_percent != 100:
+                self.final_progress_updated.emit(100, label)
+        except _ExportCancelled:
+            self._terminate_process(proc)
+            raise
+        except Exception:
+            self._terminate_process(proc)
+            raise
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            stderr_file.close()
 
     def _run_audio_tasks(
         self,
@@ -2796,11 +2977,23 @@ class MediaExportWorker(QThread):
                     step, total_steps,
                     "Writing output files..."
                 )
-                for cache_path, out_file in separate_outputs:
+                total_outputs = len(separate_outputs)
+                if total_outputs:
+                    self.final_progress_updated.emit(
+                        0, "Writing output files..."
+                    )
+                for output_index, (cache_path, out_file) in enumerate(
+                    separate_outputs, start=1
+                ):
                     if self._cancelled:
                         self.export_cancelled.emit()
                         return
                     self._transfer_cached_file(cache_path, out_file)
+                    if total_outputs:
+                        self.final_progress_updated.emit(
+                            int(output_index * 100 / total_outputs),
+                            "Writing output files..."
+                        )
                 succeeded = True
                 self.export_finished.emit(
                     f"Exported {exported_count} media clip(s) to:\n{self.target_path}"
@@ -3306,6 +3499,9 @@ class MediaExportWorker(QThread):
                     f"Exported {len(items)} line(s) into:\n{self.target_path}"
                 )
 
+        except _ExportCancelled:
+            self.export_cancelled.emit()
+            return
         except FileNotFoundError as e:
             self.export_failed.emit(
                 f"Required executable not found:\n{e}{self._cache_note()}"
@@ -3433,11 +3629,10 @@ class MediaExportWorker(QThread):
             part_file,
         ]
         try:
-            subprocess.run(
+            self._run_ffmpeg_with_progress(
                 cmd,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                duration,
+                "Writing final media file...",
             )
             os.replace(part_file, out_file)
         except Exception:
@@ -4012,12 +4207,11 @@ class MediaExportWorker(QThread):
             part_file,
         ]
         try:
-            subprocess.run(
+            self._run_ffmpeg_with_progress(
                 cmd,
-                check=True,
+                duration,
+                "Writing final media file...",
                 cwd=tmp_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
             )
             os.replace(part_file, out_file)
         except Exception:
@@ -4148,11 +4342,10 @@ class MediaExportWorker(QThread):
             part_file,
         ]
         try:
-            subprocess.run(
+            self._run_ffmpeg_with_progress(
                 cmd,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                duration,
+                "Writing final media file...",
             )
             os.replace(part_file, out_file)
         except Exception:
@@ -4175,6 +4368,7 @@ class MediaExportWorker(QThread):
         self._write_concat_media_list(
             segment_paths, segment_durations, list_path
         )
+        duration = sum(segment_durations)
 
         part_file = _partial_file_path(out_file)
         copy_cmd = [
@@ -4186,12 +4380,11 @@ class MediaExportWorker(QThread):
         ]
         try:
             try:
-                subprocess.run(
+                self._run_ffmpeg_with_progress(
                     copy_cmd,
-                    check=True,
+                    duration,
+                    "Assembling video...",
                     cwd=tmp_dir,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
                 )
                 os.replace(part_file, out_file)
                 return
@@ -4205,12 +4398,11 @@ class MediaExportWorker(QThread):
                 *self._video_codec_args(ext),
                 part_file,
             ]
-            subprocess.run(
+            self._run_ffmpeg_with_progress(
                 reencode_cmd,
-                check=True,
+                duration,
+                "Assembling video (re-encoding)...",
                 cwd=tmp_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
             )
             os.replace(part_file, out_file)
         except Exception:
@@ -4499,17 +4691,22 @@ class MediaExportWorker(QThread):
                 pass
             raise
 
-    @staticmethod
     def _concat_wav_segments(
+        self,
         segment_paths: list[str],
         codec_args: list[str],
         out_file: str,
-        tmp_dir: str
+        tmp_dir: str,
+        duration: float | None = None
     ):
         list_path = os.path.join(tmp_dir, "concat.txt")
-        MediaExportWorker._write_concat_audio_list(
-            segment_paths, list_path
-        )
+        self._write_concat_audio_list(segment_paths, list_path)
+        if duration is None:
+            duration = sum(
+                self._wav_duration(path)
+                for path in segment_paths
+                if os.path.isfile(path)
+            )
 
         part_file = _partial_file_path(out_file)
         cmd = [
@@ -4521,7 +4718,11 @@ class MediaExportWorker(QThread):
             part_file,
         ]
         try:
-            subprocess.run(cmd, check=True)
+            self._run_ffmpeg_with_progress(
+                cmd,
+                duration,
+                "Concatenating audio...",
+            )
             os.replace(part_file, out_file)
         except Exception:
             try:
@@ -12735,10 +12936,7 @@ class SubtitleEditor(QMainWindow):
 
         sorted_subs = sorted(copy.deepcopy(self.subtitles), key=lambda s: s["start"])
 
-        progress = QProgressDialog("Preparing media export...", "Cancel", 0, len(sorted_subs), self)
-        progress.setWindowTitle("Export Media Clips")
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
+        progress = ExportProgressDialog(self)
 
         self._export_worker = MediaExportWorker(
             media_path=self.media_path,
@@ -12750,9 +12948,10 @@ class SubtitleEditor(QMainWindow):
         )
 
         def on_progress(cur: int, total: int, msg: str):
-            progress.setMaximum(total)
-            progress.setValue(cur)
-            progress.setLabelText(msg)
+            progress.set_stage_progress(cur, total, msg)
+
+        def on_final_progress(percent: int, msg: str):
+            progress.set_final_progress(percent, msg)
 
         def on_finished(summary: str):
             progress.close()
@@ -12768,12 +12967,16 @@ class SubtitleEditor(QMainWindow):
             progress.close()
             self._export_worker = None
 
-        progress.canceled.connect(self._export_worker.cancel)
+        progress.cancelled.connect(self._export_worker.cancel)
         self._export_worker.progress_updated.connect(on_progress)
+        self._export_worker.final_progress_updated.connect(
+            on_final_progress
+        )
         self._export_worker.export_finished.connect(on_finished)
         self._export_worker.export_failed.connect(on_failed)
         self._export_worker.export_cancelled.connect(on_cancelled)
 
+        progress.show()
         self._export_worker.start()
 
     def add_subtitle(self):
