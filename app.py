@@ -68,7 +68,7 @@ MIN_MEDIA_GAP_SEC = 0.02
 SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
-EXPORT_CACHE_VERSION = 3
+EXPORT_CACHE_VERSION = 4
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
@@ -4038,15 +4038,25 @@ class MediaExportWorker(QThread):
     ):
         sequence = normalize_sequence_steps(sequence)
         inputs: list[str] = []
+        input_count = 0
         media_idx = -1
         tts_idx = -1
+        media_duration = 0.0
 
         has_media = bool(media_path and os.path.isfile(media_path))
         if sequence_has_type(sequence, SEQUENCE_ORIGINAL) and item["has_orig"] and has_media:
-            media_idx = len(inputs) // 2
-            inputs.extend(["-i", media_path])
+            clip_start = max(0.0, float(item["start"]))
+            media_duration = max(0.001, float(item["end"]) - clip_start)
+            media_idx = input_count
+            input_count += 1
+            inputs.extend([
+                "-ss", f"{clip_start:.6f}",
+                "-t", f"{media_duration:.6f}",
+                "-i", media_path,
+            ])
         if sequence_has_type(sequence, SEQUENCE_TRANSLATION) and item["tts_wav"]:
-            tts_idx = len(inputs) // 2
+            tts_idx = input_count
+            input_count += 1
             inputs.extend(["-i", item["tts_wav"]])
 
         filter_parts: list[str] = []
@@ -4072,11 +4082,9 @@ class MediaExportWorker(QThread):
             elif step_type == SEQUENCE_ORIGINAL and media_idx >= 0:
                 lbl = f"[o{step_i}]"
                 speed = step.get("speed", 1.0)
-                duration_sec = (
-                    max(0.0, item["end"] - item["start"]) / speed
-                )
+                duration_sec = media_duration / speed
                 filter_parts.append(
-                    f"[{media_idx}:a]atrim=start={item['start']:.3f}:end={item['end']:.3f},"
+                    f"[{media_idx}:a]atrim=start=0:end={media_duration:.6f},"
                     "aresample=44100,aformat=channel_layouts=stereo,"
                     "asetpts=PTS-STARTPTS"
                     f"{audio_speed_filter(speed, self._speed_engine)},"
