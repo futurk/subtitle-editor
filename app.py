@@ -4648,7 +4648,7 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_leading_silence = QSpinBox()
         self.spin_leading_silence.setRange(0, 30000)
         self.spin_leading_silence.setSingleStep(100)
-        self.spin_leading_silence.setValue(1000)
+        self.spin_leading_silence.setValue(0)
         self.spin_leading_silence.setSuffix(" ms")
 
         self.spin_line_pause = QSpinBox()
