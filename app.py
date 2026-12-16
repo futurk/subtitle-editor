@@ -68,7 +68,7 @@ MIN_MEDIA_GAP_SEC = 0.02
 SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
-EXPORT_CACHE_VERSION = 2
+EXPORT_CACHE_VERSION = 3
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
 DEFAULT_VIDEO_WIDTH = 1280
@@ -2064,13 +2064,19 @@ def build_media_export_items(
     duration_sec: float,
     padding_sec: float,
     needs_orig: bool,
-    needs_trans: bool
+    needs_trans: bool,
+    prevent_overlap: bool = True
 ) -> list[dict]:
     """Builds the per-line items used by media exports."""
-    items: list[dict] = []
+    padding_sec = max(0.0, float(padding_sec))
+    candidates: list[tuple[dict, float, float]] = []
     for source_index, sub in enumerate(subtitles, start=1):
-        start = max(0.0, sub["start"] - padding_sec)
-        end = sub["end"] + padding_sec
+        raw_start = max(0.0, float(sub["start"]))
+        raw_end = float(sub["end"])
+        if duration_sec > 0:
+            raw_end = min(duration_sec, raw_end)
+        start = max(0.0, raw_start - padding_sec)
+        end = raw_end + padding_sec
         if duration_sec > 0:
             end = min(duration_sec, end)
         tr_text = sub.get("translation", "").strip()
@@ -2085,7 +2091,7 @@ def build_media_export_items(
         if not has_valid_orig and not has_valid_trans:
             continue
 
-        items.append({
+        item = {
             "source_index": source_index,
             "start": start,
             "end": end,
@@ -2093,7 +2099,27 @@ def build_media_export_items(
             "text": str(sub.get("text", "")).strip(),
             "translation": tr_text,
             "tts_wav": None,
-        })
+        }
+        candidates.append((item, raw_start, raw_end))
+
+    if prevent_overlap:
+        two_padding = 2.0 * padding_sec
+        for idx in range(len(candidates) - 1):
+            item, _raw_start, raw_end = candidates[idx]
+            next_item, next_raw_start, _next_raw_end = candidates[idx + 1]
+            if next_raw_start < raw_end:
+                # Genuine subtitle overlap: don't add padding into it.
+                item["end"] = raw_end
+                next_item["start"] = next_raw_start
+            elif next_raw_start - raw_end < two_padding:
+                # Split the available gap so source audio is not repeated.
+                boundary = (raw_end + next_raw_start) / 2.0
+                item["end"] = boundary
+                next_item["start"] = boundary
+
+    items = [item for item, _raw_start, _raw_end in candidates]
+    for item in items:
+        item["has_orig"] = item["end"] > item["start"] + 0.005
     return items
 
 
@@ -2316,6 +2342,9 @@ class MediaExportWorker(QThread):
         leading_silence_sec = self.options["leading_silence_ms"] / 1000.0
         padding_sec = self.options["padding_ms"] / 1000.0
         line_pause_sec = self.options["line_pause_ms"] / 1000.0
+        prevent_source_overlap = bool(
+            self.options.get("prevent_source_overlap", True)
+        )
         tts_locale = self.options["tts_locale"]
         tts_voice = self.options["tts_voice"]
         tts_config = self.options.get("tts_config") or tts_settings_snapshot()
@@ -2352,7 +2381,8 @@ class MediaExportWorker(QThread):
             self.duration_sec,
             padding_sec,
             needs_orig,
-            needs_trans
+            needs_trans,
+            prevent_overlap=prevent_source_overlap
         )
 
         if not items:
@@ -2414,6 +2444,7 @@ class MediaExportWorker(QThread):
                 "sequence": sequence,
                 "leading_silence_ms": int(round(leading_silence_sec * 1000)),
                 "padding_ms": int(round(padding_sec * 1000)),
+                "prevent_source_overlap": prevent_source_overlap,
                 "line_pause_ms": int(round(line_pause_sec * 1000)),
                 "include_media_between": include_media_between,
                 "exclude_intro_outro": exclude_intro_outro,
@@ -4640,8 +4671,18 @@ class ExportMediaClipsDialog(QDialog):
         self.spin_padding.setValue(200)
         self.spin_padding.setSuffix(" ms")
         self.spin_padding.setToolTip(
-            "Expands the source-media interval around each line. When media "
-            "between lines is included, this interval is excluded from the gaps."
+            "Maximum source-media context included before and after each line. "
+            "With media between lines, this context is excluded from the gaps."
+        )
+
+        self.chk_prevent_overlap = QCheckBox(
+            "Prevent overlapping original context"
+        )
+        self.chk_prevent_overlap.setChecked(True)
+        self.chk_prevent_overlap.setToolTip(
+            "When lines are close, split the available gap between them so "
+            "source audio is not repeated. Uncheck to allow padded line clips "
+            "to overlap and repeat context."
         )
 
         self.chk_burn_subtitles = QCheckBox("Burn subtitles into video")
@@ -4724,11 +4765,12 @@ class ExportMediaClipsDialog(QDialog):
         sequence_form.addRow("", self.lbl_voice_status)
         left_column.addWidget(sequence_group)
 
-        timing_group = QGroupBox("Timing and Padding")
+        timing_group = QGroupBox("Timing and Context")
         timing_form = QFormLayout(timing_group)
         timing_form.setSpacing(8)
         timing_form.addRow("Leading Silence:", self.spin_leading_silence)
-        timing_form.addRow("Original Trim Padding:", self.spin_padding)
+        timing_form.addRow("Original Context (max):", self.spin_padding)
+        timing_form.addRow(self.chk_prevent_overlap)
         right_column.addWidget(timing_group)
 
         self.video_group = QGroupBox("Video Subtitles")
@@ -5006,6 +5048,7 @@ class ExportMediaClipsDialog(QDialog):
         self.combo_voice.setEnabled(uses_tts)
         self.spin_line_pause.setEnabled(is_concat and not include_media)
         self.spin_padding.setEnabled(uses_orig or include_media)
+        self.chk_prevent_overlap.setEnabled(uses_orig or include_media)
         self.video_group.setEnabled(is_video)
         self.chk_burn_subtitles.setEnabled(is_video)
         self.chk_use_ass.setEnabled(
@@ -5066,7 +5109,8 @@ class ExportMediaClipsDialog(QDialog):
                 tiny_gaps, min_gap_sec = self._tiny_gap_provider(
                     self._current_sequence(),
                     self.spin_padding.value(),
-                    self.chk_exclude_intro_outro.isChecked()
+                    self.chk_exclude_intro_outro.isChecked(),
+                    self.chk_prevent_overlap.isChecked()
                 )
             except Exception:
                 tiny_gaps, min_gap_sec = [], 0.0
@@ -5128,6 +5172,7 @@ class ExportMediaClipsDialog(QDialog):
             "ext": str(self.combo_format.currentData()),
             "leading_silence_ms": self.spin_leading_silence.value(),
             "padding_ms": self.spin_padding.value(),
+            "prevent_source_overlap": self.chk_prevent_overlap.isChecked(),
             "line_pause_ms": self.spin_line_pause.value(),
             "include_media_between": include_media,
             "exclude_intro_outro": exclude_intro_outro,
@@ -12133,7 +12178,8 @@ class SubtitleEditor(QMainWindow):
         self,
         sequence: list[dict],
         padding_ms: int,
-        exclude_intro_outro: bool
+        exclude_intro_outro: bool,
+        prevent_overlap: bool = True
     ) -> tuple[list[dict], float]:
         min_gap_sec = MIN_MEDIA_GAP_SEC
         subs = sorted(self.subtitles, key=lambda s: s["start"])
@@ -12144,7 +12190,8 @@ class SubtitleEditor(QMainWindow):
             self._duration_sec,
             padding_ms / 1000.0,
             needs_orig,
-            needs_trans
+            needs_trans,
+            prevent_overlap=prevent_overlap
         )
         if not items:
             return [], min_gap_sec
