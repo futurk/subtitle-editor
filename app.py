@@ -69,7 +69,7 @@ MIN_MEDIA_GAP_SEC = 0.02
 SPEED_ENGINE_RUBBERBAND = "rubberband"
 SPEED_ENGINE_ATEMPO = "atempo"
 SPEED_PREVIEW_MAX_SOURCE_SEC = 4.0
-EXPORT_CACHE_VERSION = 6
+EXPORT_CACHE_VERSION = 7
 EXPORT_AUDIO_WORKERS = max(1, min(4, os.cpu_count() or 1))
 EXPORT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
 EXPORT_CACHE_MAX_AGE_SEC = 14 * 24 * 60 * 60
@@ -2181,6 +2181,67 @@ def _export_cache_root() -> str:
             return tempfile.gettempdir()
 
 
+def _shared_cache_dir(category: str) -> str:
+    path = os.path.join(
+        _export_cache_root(), "_shared", category
+    )
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def _touch_cache_file(path: str):
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _evict_shared_cache(shared_root: str):
+    now = time.time()
+    entries: list[tuple[float, int, str]] = []
+    try:
+        for root, _dirs, files in os.walk(shared_root):
+            for name in files:
+                full = os.path.join(root, name)
+                try:
+                    stat = os.stat(full)
+                except OSError:
+                    continue
+                entries.append((stat.st_mtime, stat.st_size, full))
+    except OSError:
+        return
+
+    for mtime, _size, full in entries:
+        if now - mtime > EXPORT_CACHE_MAX_AGE_SEC:
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+
+    remaining = [
+        (mtime, size, full)
+        for mtime, size, full in entries
+        if os.path.isfile(full)
+    ]
+    max_bytes = EXPORT_CACHE_MAX_BYTES // 2
+    total = sum(size for _mtime, size, _full in remaining)
+    if total <= max_bytes:
+        return
+    for mtime, size, full in sorted(remaining):
+        if total <= max_bytes:
+            break
+        if now - mtime < 3600:
+            continue
+        try:
+            os.remove(full)
+            total -= size
+        except OSError:
+            pass
+
+
 def _directory_size(path: str) -> int:
     total = 0
     try:
@@ -2196,6 +2257,7 @@ def _directory_size(path: str) -> int:
 
 
 def _evict_export_cache(cache_root: str, keep_dir: str):
+    _evict_shared_cache(os.path.join(cache_root, "_shared"))
     keep_abs = os.path.abspath(keep_dir) if keep_dir else ""
     now = time.time()
     entries: list[tuple[float, str]] = []
@@ -2205,6 +2267,8 @@ def _evict_export_cache(cache_root: str, keep_dir: str):
         return
 
     for name in names:
+        if name == "_shared":
+            continue
         full = os.path.join(cache_root, name)
         if not os.path.isdir(full):
             continue
@@ -2395,6 +2459,56 @@ class MediaExportWorker(QThread):
             default=str
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _source_audio_cache_path(self) -> str:
+        media_stat: dict = {"path": os.path.realpath(self.media_path)}
+        try:
+            stat = os.stat(self.media_path)
+            media_stat["size"] = stat.st_size
+            media_stat["mtime_ns"] = stat.st_mtime_ns
+        except OSError:
+            pass
+        payload = json.dumps(
+            {
+                "version": 1,
+                "format": "wav_44100_stereo_s16le",
+                "media": media_stat,
+            },
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return os.path.join(
+            _shared_cache_dir("source_audio"), f"{digest}.wav"
+        )
+
+    @staticmethod
+    def _normalize_tts_text(text: str) -> str:
+        return re.sub(r"\s+", " ", str(text)).strip()
+
+    def _tts_cache_path(
+        self,
+        text: str,
+        locale_code: str,
+        voice_id: str,
+        config: dict
+    ) -> str:
+        payload = json.dumps(
+            {
+                "version": 1,
+                "text": self._normalize_tts_text(text),
+                "locale": str(locale_code or ""),
+                "voice": str(voice_id or ""),
+                "normalize": False,
+                "config": config,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return os.path.join(
+            _shared_cache_dir("tts"), f"{digest}.wav"
+        )
 
     def _cache_note(self) -> str:
         if self._job_dir:
@@ -2739,22 +2853,31 @@ class MediaExportWorker(QThread):
             if needs_trans:
                 stage_start = step
                 stage_end = step + len(items)
-                tts_dir = os.path.join(tmp_dir, "tts")
-                os.makedirs(tts_dir, exist_ok=True)
                 staging_dir = os.path.join(tmp_dir, "tts_staging")
                 if os.path.isdir(staging_dir):
                     shutil.rmtree(staging_dir, ignore_errors=True)
 
-                tts_items = [item for item in items if item["translation"]]
-                missing_tts: list[tuple[dict, str]] = []
-                for item in tts_items:
-                    target_path = os.path.join(
-                        tts_dir, f"tts_{item['source_index']:05d}.wav"
+                tts_paths: list[tuple[dict, str]] = []
+                missing_by_path: dict[str, tuple[str, str]] = {}
+                for item in items:
+                    if not item["translation"]:
+                        continue
+                    cache_path = self._tts_cache_path(
+                        item["translation"],
+                        tts_locale,
+                        tts_voice,
+                        tts_config,
                     )
-                    if self._wav_ready(target_path):
-                        item["tts_wav"] = target_path
+                    tts_paths.append((item, cache_path))
+                    if self._wav_ready(cache_path):
+                        _touch_cache_file(cache_path)
+                        item["tts_wav"] = cache_path
                     else:
-                        missing_tts.append((item, target_path))
+                        missing_by_path.setdefault(
+                            cache_path,
+                            (item["translation"], cache_path),
+                        )
+                missing_tts = list(missing_by_path.values())
 
                 if missing_tts:
                     os.makedirs(staging_dir, exist_ok=True)
@@ -2770,8 +2893,7 @@ class MediaExportWorker(QThread):
                         try:
                             wav_paths = OfflineTTSEngine.synthesize_many_to_wav(
                                 [
-                                    item["translation"]
-                                    for item, _target in missing_tts
+                                    text for text, _path in missing_tts
                                 ],
                                 staging_dir,
                                 locale_code=tts_locale,
@@ -2785,17 +2907,17 @@ class MediaExportWorker(QThread):
                                     f"Batch TTS returned {len(wav_paths)} file(s) "
                                     f"for {len(missing_tts)} line(s)."
                                 )
-                            for (item, target_path), wav_path in zip(
+                            for (_text, cache_path), wav_path in zip(
                                 missing_tts, wav_paths
                             ):
-                                os.replace(wav_path, target_path)
-                                item["tts_wav"] = target_path
+                                os.replace(wav_path, cache_path)
+                                _touch_cache_file(cache_path)
                         except Exception as batch_error:
                             self.progress_updated.emit(
                                 stage_start, total_steps,
                                 "Batch TTS failed; retrying line by line..."
                             )
-                            for idx, (item, target_path) in enumerate(
+                            for idx, (text, cache_path) in enumerate(
                                 missing_tts, start=1
                             ):
                                 if self._cancelled:
@@ -2807,30 +2929,35 @@ class MediaExportWorker(QThread):
                                     f"Synthesizing offline TTS "
                                     f"({idx}/{len(missing_tts)})..."
                                 )
-                                part_path = _partial_file_path(target_path)
+                                part_path = os.path.join(
+                                    tmp_dir, f"tts_part_{idx:05d}.wav"
+                                )
                                 try:
                                     OfflineTTSEngine.synthesize_to_wav(
-                                        text=item["translation"],
+                                        text=text,
                                         out_wav_path=part_path,
                                         locale_code=tts_locale,
                                         voice_id=tts_voice,
                                         config=tts_config,
                                         normalize=False
                                     )
-                                    os.replace(part_path, target_path)
+                                    os.replace(part_path, cache_path)
+                                    _touch_cache_file(cache_path)
                                 except Exception as exc:
-                                    try:
-                                        if os.path.exists(part_path):
-                                            os.remove(part_path)
-                                    except OSError:
-                                        pass
+                                    for leftover in (
+                                        part_path,
+                                        part_path + ".raw_tts.wav",
+                                    ):
+                                        try:
+                                            if os.path.exists(leftover):
+                                                os.remove(leftover)
+                                        except OSError:
+                                            pass
                                     raise RuntimeError(
-                                        f"TTS failed for line "
-                                        f"{item['source_index']}: {exc}\n\n"
+                                        f"TTS failed: {exc}\n\n"
                                         f"Batch attempt failed with:\n"
                                         f"{batch_error}"
                                     ) from exc
-                                item["tts_wav"] = target_path
                     finally:
                         shutil.rmtree(staging_dir, ignore_errors=True)
                 else:
@@ -2839,6 +2966,13 @@ class MediaExportWorker(QThread):
                         "Using cached offline TTS..."
                     )
 
+                for item, cache_path in tts_paths:
+                    if not self._wav_ready(cache_path):
+                        raise RuntimeError(
+                            f"TTS output is missing for line "
+                            f"{item['source_index']}."
+                        )
+                    item["tts_wav"] = cache_path
                 step = stage_end
 
             # Stage 2: Assemble via FFmpeg
@@ -4418,9 +4552,18 @@ class MediaExportWorker(QThread):
         tmp_dir: str,
         required: bool = True
     ) -> str:
+        shared_path = self._source_audio_cache_path()
+        if self._wav_ready(shared_path):
+            _touch_cache_file(shared_path)
+            return shared_path
         out_path = os.path.join(tmp_dir, "source_audio.wav")
         if self._wav_ready(out_path):
-            return out_path
+            try:
+                os.replace(out_path, shared_path)
+                _touch_cache_file(shared_path)
+                return shared_path
+            except OSError:
+                return out_path
         part_path = _partial_file_path(out_path)
         try:
             if os.path.exists(part_path):
@@ -4497,8 +4640,13 @@ class MediaExportWorker(QThread):
                 "The extracted source audio is empty. "
                 "Does this media file contain an audio track?"
             )
-        os.replace(part_path, out_path)
-        return out_path
+        try:
+            os.replace(part_path, shared_path)
+            _touch_cache_file(shared_path)
+            return shared_path
+        except OSError:
+            os.replace(part_path, out_path)
+            return out_path
 
     @staticmethod
     def _gap_item(start: float, end: float) -> dict:
